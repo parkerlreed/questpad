@@ -326,6 +326,9 @@ pub fn is_stylus(slot: u8) -> bool {
 pub fn link_drop(slot: u8) {
     hands()[slot as usize] = IDLE;
     notif_off()[slot as usize] = 0;
+    if *mouse_slot() == slot {
+        *mouse_slot() = 0; // the mouse-driving device left; wait for the next active one
+    }
     publish();
 }
 
@@ -367,11 +370,29 @@ const MOUSE_GRIP_PRESS: u16 = (ANALOG_MAX as u32 * 40 / 100) as u16;
 /// Thumbstick deflection (of 32000) past which the controller scrolls, and the wheel rate.
 const MOUSE_SCROLL_DEADZONE: i32 = STICK_FULL * 30 / 100;
 const MOUSE_SCROLL_RATE: f32 = 12.0; // wheel notches/sec at full deflection
+/// Sensor-gyro -> model-frame rows for pitch (row 0) and yaw (row 1), from host calibration
+/// (viewer/axis_fix.json = stylus, viewer/axis_fix_controller.json = controller). Only these two
+/// rows matter for the cursor.
+const STYLUS_FIX: [[f32; 3]; 2] = [
+    [0.934452, 0.353183, 0.045403],
+    [0.008114, 0.106352, -0.994295],
+];
+const CONTROLLER_FIX: [[f32; 3]; 2] = [
+    [0.849672, 0.520379, 0.085222],
+    [0.268009, -0.286988, -0.919679],
+];
 
 /// Sub-count cursor / wheel accumulators (dx, dy, wheel) and the last IMU timestamp.
 static mut MOUSE_ACC: [f32; 3] = [0.0; 3];
 static mut MOUSE_LAST_TS: u32 = 0;
 static mut MOUSE_HAS_TS: bool = false;
+/// Slot currently driving the mouse: the last controller/stylus that moved or was pressed (0 = none
+/// yet). Lets whichever device you pick up take over the cursor and clicks.
+static mut MOUSE_SLOT: u8 = 0;
+
+fn mouse_slot() -> &'static mut u8 {
+    unsafe { &mut *core::ptr::addr_of_mut!(MOUSE_SLOT) }
+}
 
 fn mouse_state() -> (&'static mut [f32; 3], &'static mut u32, &'static mut bool) {
     unsafe {
@@ -384,9 +405,8 @@ fn mouse_state() -> (&'static mut [f32; 3], &'static mut u32, &'static mut bool)
 }
 
 /// Compute and signal a mouse report from `h`'s latest IMU sample and inputs. Called per id-1 sample
-/// of the gyro-source hand while in Mouse USB mode.
+/// of the last-active device (`MOUSE_SLOT`) while in Mouse USB mode.
 fn emit_mouse(h: &Hand) {
-    let s = settings::get();
     let (acc, last_ts, has_ts) = mouse_state();
 
     // dt from the controller timestamp (µs), clamped like the host air mouse.
@@ -399,15 +419,14 @@ fn emit_mouse(h: &Hand) {
     *last_ts = h.imu.ts;
     *has_ts = true;
 
-    // Map gyro into the model frame (same imu_map the DS4 gyro uses): [0]=pitch, [1]=yaw, [2]=roll.
-    let pick = |i: usize| {
-        let axis = (s.imu_map[i] & 0x03) as usize;
-        let v = h.imu.gyro[axis.min(2)] as f32;
-        if s.imu_map[i] & 0x80 != 0 { -v } else { v }
-    };
-    let lsb = if h.stylus { 12.288 } else { 8.192 }; // MX Ink reads 1.5x fast
-    let mut yaw = pick(1) / lsb;
-    let mut pitch = pick(0) / lsb;
+    // Per-device gyro orientation: model frame = M * sensor gyro (deg/s), row 0 = pitch, row 1 = yaw.
+    // The stylus and controllers mount the IMU differently, so a single axis map can't fit all three;
+    // these matrices come from the host's calibrate_axes.py (viewer/axis_fix*.json). The left
+    // controller's gyro was already rotated into the right frame above, so CONTROLLER_FIX fits both.
+    let (lsb, m) = if h.stylus { (12.288f32, &STYLUS_FIX) } else { (8.192f32, &CONTROLLER_FIX) };
+    let g = [h.imu.gyro[0] as f32 / lsb, h.imu.gyro[1] as f32 / lsb, h.imu.gyro[2] as f32 / lsb];
+    let mut pitch = m[0][0] * g[0] + m[0][1] * g[1] + m[0][2] * g[2];
+    let mut yaw = m[1][0] * g[0] + m[1][1] * g[1] + m[1][2] * g[2];
     if yaw.abs() < MOUSE_DEADZONE_DPS { yaw = 0.0; }
     if pitch.abs() < MOUSE_DEADZONE_DPS { pitch = 0.0; }
     acc[0] += yaw * dt * MOUSE_SENS * if MOUSE_INVERT_X { -1.0 } else { 1.0 };
@@ -467,7 +486,9 @@ pub fn link_notifications(slot: u8, mut buf: &[u8]) {
             1 if len >= 18 => {
                 let mut accel = [i16_at(6), i16_at(8), i16_at(10)];
                 let mut gyro = [i16_at(12), i16_at(14), i16_at(16)];
-                if h.side == Some(Side::Left) {
+                // The left *controller* IMU is a right one rotated; bring it into the right frame.
+                // The stylus has side=left too but its own orientation, so don't frame it.
+                if h.side == Some(Side::Left) && !h.stylus {
                     accel = left_to_right_frame(accel);
                     gyro = left_to_right_frame(gyro);
                 }
@@ -477,11 +498,18 @@ pub fn link_notifications(slot: u8, mut buf: &[u8]) {
                     gyro = [0, 1, 2].map(|i| gyro[i].saturating_sub(r.offset[i]));
                 }
                 h.imu = Imu { ts: u32::from_le_bytes([d[0], d[1], d[2], d[3]]), accel, gyro };
-                if h.imu.gyro.iter().any(|g| (*g as i32).abs() > STILL_GYRO) {
+                let moving = h.imu.gyro.iter().any(|g| (*g as i32).abs() > STILL_GYRO);
+                if moving {
                     activity()[slot].moving = true;
                 }
-                if gyro_source && settings::get().mode == settings::Mode::Mouse {
-                    emit_mouse(h);
+                if settings::get().mode == settings::Mode::Mouse {
+                    // Whichever device was last moved or pressed drives the cursor and clicks.
+                    if moving || active(h) {
+                        *mouse_slot() = slot as u8;
+                    }
+                    if *mouse_slot() == slot as u8 {
+                        emit_mouse(h);
+                    }
                 }
                 changed |= gyro_source;
             }
