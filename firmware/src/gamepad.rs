@@ -819,7 +819,10 @@ pub fn power_policy(slot: u8, frame: u32) -> PowerAction {
         }
         return PowerAction::None;
     }
-    if menu && !mode_gesture && s.off_hold_s > 0 {
+    // Power-off gesture: Oculus / Menu held ALONE. Oculus + a face button (bits 0..2: A/X, B/Y,
+    // stick) is a pairing-mode entry (Oculus + Y / Oculus + B) -- if that counted, putting one
+    // controller into pairing mode would ArmAll and power the idle others off.
+    if menu && h.buttons & 0x07 == 0 && !mode_gesture && s.off_hold_s > 0 {
         let since = *a.hold_since.get_or_insert(frame);
         if frame.wrapping_sub(since) >= s.off_hold_s as u32 * FRAMES_PER_S {
             a.hold_since = None;
