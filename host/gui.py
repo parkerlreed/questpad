@@ -335,10 +335,15 @@ class App:
             self.status_var.set("Dongle not found. Plug it in (to leave XInput mode, hold Oculus / Menu with the "
                                 "trigger pulled for 5 s, or the dongle's button for 3 s).")
         self.connected = False
-        for state, batt, inputs in self.ctl_rows.values():
-            state.set("-")
-            batt["value"] = 0
-            inputs.set("")
+        self.slot_row = {}
+        for row in self.ctl_rows:
+            row["slot"] = None
+            row["name"].set("")
+            row["state"].set("")
+            row["batt"]["value"] = 0
+            row["inputs"].set("")
+            row["frame"].grid_remove()
+        self.no_ctl.grid()
         if self.motion:
             self.motion.clear()
         self._show_motion()
@@ -535,8 +540,17 @@ class App:
                                "3 seconds (both cycle HID -> DS4 -> XInput -> Mouse). Switch now?"):
             return
         new = dict(self.settings, mode=mode)
-        self.worker.call(lambda b: b.settings_set(new))
+        self.worker.call(lambda b: b.settings_set(new), fail=lambda e: None)
         self.status_var.set("Switching mode; the dongle is restarting...")
+        # The mode change reboots the dongle, which re-enumerates with a new USB id. Release the port
+        # and reconnect after re-enumeration, instead of relying on error-driven recovery (which races
+        # the reboot and sometimes never reconnects). XInput has no serial, so it just stays dropped.
+        def recycle():
+            time.sleep(1.2)   # let the command go out and the reboot start
+            self.worker.detach()
+            time.sleep(3.0)   # USB re-enumeration
+            self.worker.resume()
+        threading.Thread(target=recycle, daemon=True).start()
 
     # ---- motion for emulators ----
 
