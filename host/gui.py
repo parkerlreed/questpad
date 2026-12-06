@@ -215,13 +215,16 @@ class App:
         # Pairing
         pr = ttk.LabelFrame(main, text="Pairing", padding=6)
         pr.pack(fill="x", **pad)
-        self.pair_btn = ttk.Button(pr, text="Pair a controller", command=self._pair)
+        self.pair_btn = ttk.Button(pr, text="Pair Quest 1/2 Touch", command=self._pair)
         self.pair_btn.grid(row=0, column=0, sticky="w")
-        ttk.Button(pr, text="Back up pairing...", command=self._backup).grid(row=0, column=1, padx=4)
-        ttk.Button(pr, text="Restore pairing...", command=self._restore).grid(row=0, column=2, padx=4)
-        ttk.Button(pr, text="Forget pairing", command=self._forget).grid(row=0, column=3, padx=4)
-        self.pair_var = tk.StringVar(value="Or press the dongle's button, then hold Oculus + Y / Oculus + B.")
-        ttk.Label(pr, textvariable=self.pair_var, wraplength=520).grid(row=1, column=0, columnspan=4, sticky="w",
+        self.pair_ecdh_btn = ttk.Button(pr, text="Pair Touch Plus / MX Ink", command=self._pair_ecdh)
+        self.pair_ecdh_btn.grid(row=0, column=1, padx=4, sticky="w")
+        ttk.Button(pr, text="Back up pairing...", command=self._backup).grid(row=1, column=0, pady=(4, 0), sticky="w")
+        ttk.Button(pr, text="Restore pairing...", command=self._restore).grid(row=1, column=1, padx=4, pady=(4, 0))
+        ttk.Button(pr, text="Forget pairing", command=self._forget).grid(row=1, column=2, padx=4, pady=(4, 0))
+        self.pair_var = tk.StringVar(value="Touch Plus / MX Ink (Quest 3-era) use the ECDH button; it adds to "
+                                           "the existing network, so left and right can both pair.")
+        ttk.Label(pr, textvariable=self.pair_var, wraplength=520).grid(row=2, column=0, columnspan=4, sticky="w",
                                                                        pady=(4, 0))
 
         # Mode
@@ -411,6 +414,48 @@ class App:
         if self._need():
             self.pair_var.set(PAIR_TEXT["waiting"])
             self.worker.call(lambda b: b.pair_start())
+
+    def _pair_ecdh(self):
+        """Pair a Quest 3-era ECDH controller (Touch Plus / MX Ink) by running pair_ecdh.py.
+        It needs the serial port, so we release ours while it runs, then reconnect."""
+        if not self._need():
+            return
+        add = os.path.exists(os.path.join(HERE, "pairing_ecdh.json"))
+        intro = ("Add another Touch Plus / MX Ink to the existing network (keeps the ones already "
+                 "paired).\n\n" if add else
+                 "Pair a Touch Plus / MX Ink. This starts a fresh network.\n\n")
+        if not messagebox.askokcancel(
+                "Pair Touch Plus / MX Ink",
+                intro + "Put the controller in pairing mode now: hold Oculus (menu) + Y (left hand) or "
+                        "Oculus + B (right hand) until its light blinks, then click OK."):
+            return
+        self.pair_var.set("Pairing Touch Plus (ECDH) — hold the controller in pairing mode...")
+        self.pair_ecdh_btn.config(state="disabled")
+        self.worker.detach()
+        threading.Thread(target=self._run_pair_ecdh, args=(add,), daemon=True).start()
+
+    def _run_pair_ecdh(self, add):
+        import subprocess
+        set_status = lambda t: self.events.put(("call", (self.pair_var.set, t)))  # noqa: E731
+        try:
+            cmd = [sys.executable, os.path.join(HERE, "pair_ecdh.py"), "--timeout", "60"]
+            if add:
+                cmd.append("--add")
+            r = subprocess.run(cmd, cwd=HERE, capture_output=True, text=True, timeout=90)
+            out = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            last = out[-1] if out else ""
+            if r.returncode == 0:
+                set_status("Paired! " + last)
+            else:
+                set_status("Pairing failed: " + last)
+        except subprocess.TimeoutExpired:
+            set_status("Pairing timed out — no controller found in pairing mode.")
+        except Exception as e:  # noqa: BLE001
+            set_status(f"Pairing error: {e}")
+        finally:
+            time.sleep(2)
+            self.events.put(("call", (lambda _v: self.pair_ecdh_btn.config(state="normal"), None)))
+            self.worker.resume()
 
     def _backup(self):
         if not self._need():
