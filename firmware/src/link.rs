@@ -721,11 +721,7 @@ fn uplink(l: &mut Link, job: Job, mic_ok: bool) {
     }
     // [slot][tl id][0x40 | seq][log item 4][notification entries...]
     if p.len() > 7 && p[2] & TL_NOTIFICATION != 0 {
-        if RAW_NOTIFY.load(core::sync::atomic::Ordering::Relaxed) && l.frame & 3 == 0 {
-            let mut data = heapless::Vec::new();
-            let _ = data.extend_from_slice(p);
-            let _ = EVENTS.try_send(Event::LinkData { slot, rssi, mic_ok: true, data });
-        }
+        // (The uplink is forwarded to the host once, unconditionally, at the end of this fn.)
         // MX Ink / Touch Plus chunks start at byte 3; legacy Quest 1/2 Touch at byte 7. Auto-detected
         // per slot (the stylus is always 3) so a Quest 3 Touch Plus decodes without a device-type table.
         let off = crate::gamepad::notif_offset(slot, p);
