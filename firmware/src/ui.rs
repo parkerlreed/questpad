@@ -135,7 +135,7 @@ pub async fn pair_task() -> ! {
         // Back to hosting the main link (the new controller joins it right away).
         radio::stop();
         if let Some(p) = pairing::load() {
-            link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
+            link::start(p.network_id, &p.key, &p.device_key, &p.bond_tuples(), link::SESSION);
         }
         FLASH.signal(if result == PairState::Done { Flash::Ok } else { Flash::Fail });
     }

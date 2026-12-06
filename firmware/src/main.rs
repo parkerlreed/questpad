@@ -72,6 +72,7 @@ const CMD_PAIR_FORGET: u8 = 0x2D;
 const CMD_STATUS: u8 = 0x2E;
 const CMD_RAW_NOTIFY: u8 = 0x2F; // on u8: forward decrypted uplink payloads as EV_LINK_DATA (input RE)
 const CMD_PAD_SET: u8 = 0x30; // 13-byte gamepad report
+const CMD_PAIR_STORE_MULTI: u8 = 0x31; // network_id u32, net_key [16], n u8, n x (id [8], device_key [16])
 const CMD_FW_BEGIN: u8 = 0x70; // len u32
 const CMD_FW_DATA: u8 = 0x71; // off u32, data...
 const CMD_FW_COMMIT: u8 = 0x72; // len u32, crc32 u32
@@ -210,7 +211,7 @@ fn rd_u32(b: &[u8]) -> u32 {
 /// Host the link from the pairing in flash, if any.
 fn start_stored_link() {
     if let Some(p) = pairing::load() {
-        link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
+        link::start(p.network_id, &p.key, &p.device_key, &p.bond_tuples(), link::SESSION);
     }
 }
 
@@ -272,9 +273,9 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             if a.len() >= 38 {
                 let mut dev = [0u8; 16];
                 dev.copy_from_slice(&a[20..36]);
-                link::start(rd_u32(a), &net, &dev, u16::from_le_bytes([a[36], a[37]]));
+                link::start(rd_u32(a), &net, &dev, &[], u16::from_le_bytes([a[36], a[37]]));
             } else {
-                link::start(rd_u32(a), &net, &net, u16::from_le_bytes([a[20], a[21]]));
+                link::start(rd_u32(a), &net, &net, &[], u16::from_le_bytes([a[20], a[21]]));
             }
         }
         CMD_PAIR_STORE if a.len() >= 20 => {
@@ -285,10 +286,34 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             if a.len() >= 36 {
                 device_key.copy_from_slice(&a[20..36]);
             }
-            let p = pairing::Pairing { network_id: rd_u32(a), key, device_key };
+            let p = pairing::Pairing { device_key, ..pairing::Pairing::empty() };
+            let p = pairing::Pairing { network_id: rd_u32(a), key, ..p };
             radio::stop();
             let ok = pairing::store(&p);
-            link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
+            link::start(p.network_id, &p.key, &p.device_key, &p.bond_tuples(), link::SESSION);
+            out[0] = EV_FW;
+            out[1] = cmd[0];
+            out[2] = ok as u8;
+            return 3;
+        }
+        CMD_PAIR_STORE_MULTI if a.len() >= 21 => {
+            // [network_id u32][net_key 16][n_bonds u8][ n x (id 8, device_key 16) ].
+            let mut p = pairing::Pairing { network_id: rd_u32(a), ..pairing::Pairing::empty() };
+            p.key.copy_from_slice(&a[4..20]);
+            p.device_key = p.key; // a controller not in the table falls back to the network key
+            let n = (a[20] as usize).min(pairing::MAX_BONDS);
+            let mut ok = a.len() >= 21 + 24 * n;
+            if ok {
+                for (j, b) in p.bonds[..n].iter_mut().enumerate() {
+                    let base = 21 + 24 * j;
+                    b.id.copy_from_slice(&a[base..base + 8]);
+                    b.device_key.copy_from_slice(&a[base + 8..base + 24]);
+                }
+                p.n_bonds = n as u8;
+                radio::stop();
+                ok = pairing::store(&p);
+                link::start(p.network_id, &p.key, &p.device_key, &p.bond_tuples(), link::SESSION);
+            }
             out[0] = EV_FW;
             out[1] = cmd[0];
             out[2] = ok as u8;
@@ -363,7 +388,7 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             let p = pairing::load();
             out[0] = EV_PAIR_EXPORT;
             out[1] = p.is_some() as u8;
-            let p = p.unwrap_or(pairing::Pairing { network_id: 0, key: [0; 16], device_key: [0; 16] });
+            let p = p.unwrap_or(pairing::Pairing::empty());
             out[2..6].copy_from_slice(&p.network_id.to_le_bytes());
             out[6..22].copy_from_slice(&p.key);
             return 22;

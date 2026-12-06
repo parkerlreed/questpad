@@ -9,9 +9,9 @@ RADIO = 0x40001000
 FREQUENCY, TXPOWER, MODE, PCNF0, PCNF1 = 0x508, 0x50C, 0x510, 0x514, 0x518
 BASE0, BASE1, PREFIX0, PREFIX1, TXADDRESS, RXADDRESSES = 0x51C, 0x520, 0x524, 0x528, 0x52C, 0x530
 
-# USB ids the dongle firmware uses: HID mode, DS4 mode (XInput mode has no serial port).
+# USB ids the dongle firmware uses: HID mode, DS4 mode, Mouse mode (XInput mode has no serial port).
 HID_IDS = [(0x1209, 0x5151), (0x1209, 0x0001)]  # 0x0001 = firmware 1.0.0
-DONGLE_IDS = {*HID_IDS, (0x054C, 0x09CC)}
+DONGLE_IDS = {*HID_IDS, (0x054C, 0x09CC), (0x1209, 0x5152)}  # 0x5152 = Mouse mode
 
 
 def open_hid():
@@ -238,6 +238,19 @@ class Bridge:
         f = self._wait(0xF0, timeout=2.0)
         return bool(f[2])
 
+    def pair_store_multi(self, network_id, network_key, bonds):
+        """Save a multi-controller ECDH network in dongle flash and (re)start the link.
+        `bonds` is a list of (controller_id: 8 bytes, device_key: 16 bytes); every controller
+        joins with `network_key` and sends data with its own device key. Up to 4 controllers."""
+        p = struct.pack("<BI", 0x31, network_id) + bytes(network_key) + bytes([len(bonds)])
+        for cid, dev in bonds:
+            if len(cid) != 8 or len(dev) != 16:
+                raise ValueError("bond id must be 8 bytes and device_key 16 bytes")
+            p += bytes(cid) + bytes(dev)
+        self.send(p)
+        f = self._wait(0xF0, timeout=2.0)
+        return bool(f[2])
+
     def pair_get(self):
         """-> (stored network id or None, link running)."""
         self.send(b"\x23")
@@ -288,7 +301,7 @@ class Bridge:
         ctl = [(f[i], "right" if f[i + 1] else "left", None if f[i + 2] == 255 else f[i + 2])
                for i in range(5, 5 + 3 * n, 3)]
         flags = dict(zip((c[0] for c in ctl), f[5 + 3 * n : 5 + 4 * n])) if len(f) >= 5 + 4 * n else {}
-        return dict(mode=cls.MODES[f[1]] if f[1] < 3 else f[1], paired=bool(f[2]),
+        return dict(mode=cls.MODES[f[1]] if f[1] < len(cls.MODES) else f[1], paired=bool(f[2]),
                     pair_state=cls.PAIR_STATES[f[3]] if f[3] < 7 else f[3], controllers=ctl, flags=flags)
 
     def pair_start(self):

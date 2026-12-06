@@ -88,6 +88,8 @@ enum Phase {
 struct Slot {
     used: bool,
     id: [u8; 8],
+    /// Data-uplink key for the controller in this slot (its ECDH device key, or the network key).
+    dev_key: [u8; 16],
     last_frame: u32,
     right: bool,
     /// Request being (re)sent in beacons until the device echoes its seq.
@@ -117,6 +119,7 @@ const NO_JOB: Job = Job { buf: 0, slot: 0, rssi: 0, ts: 0 };
 const EMPTY_SLOT: Slot = Slot {
     used: false,
     id: [0; 8],
+    dev_key: [0; 16],
     last_frame: 0,
     right: false,
     pending: None,
@@ -206,10 +209,28 @@ static mut LINK: Link = Link {
 #[repr(C, align(4))]
 struct CcmCnf([u8; 33]);
 static mut CNF: CcmCnf = CcmCnf([0; 33]);
-/// Connection/join (slot 0) uses the network key; data slots (1..) use the device key.
-/// For non-ECDH controllers both are the same link key, so behaviour is unchanged.
+/// Connection/join (slot 0) uses the network key; data slots (1..) use each controller's device
+/// key, chosen at join by matching the controller id against `BONDS` (falling back to `DEFAULT_DEV_KEY`,
+/// which is the network key for a pure-legacy network). For non-ECDH controllers all keys are the
+/// same link key, so behaviour is unchanged.
+const BOND_MAX: usize = 4;
 static mut NET_KEY: [u8; 16] = [0; 16];
-static mut DEV_KEY: [u8; 16] = [0; 16];
+static mut DEFAULT_DEV_KEY: [u8; 16] = [0; 16];
+static mut BONDS: [([u8; 8], [u8; 16]); BOND_MAX] = [([0; 8], [0; 16]); BOND_MAX];
+static mut NBONDS: usize = 0;
+
+/// The data-uplink key for a controller: its own ECDH key if bonded, else the network/default key.
+fn dev_key_for(id: &[u8; 8]) -> [u8; 16] {
+    unsafe {
+        let bonds = &*addr_of!(BONDS);
+        for b in &bonds[..NBONDS] {
+            if &b.0 == id {
+                return b.1;
+            }
+        }
+        *addr_of!(DEFAULT_DEV_KEY)
+    }
+}
 /// Debug: forward decrypted uplink payloads to the host (EV_LINK_DATA) for input decoding.
 pub static RAW_NOTIFY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static mut SCRATCH: [u32; 68] = [0; 68];
@@ -235,9 +256,12 @@ fn peek(addr: u32) -> u32 {
 // ---- thread-mode API ----
 
 /// Start hosting network `network_id` with the connection key `net_key` (slot-0 join /
-/// connection requests) and the data key `dev_key` (device uplinks in slots 1..). For
-/// non-ECDH controllers pass the same link key for both.
-pub fn start(network_id: u32, net_key: &[u8; 16], dev_key: &[u8; 16], session: u16) {
+/// connection requests). Data uplinks use `default_dev_key`, except for controllers listed in
+/// `bonds` (by 8-byte id), which use their own ECDH device key — so left and right ECDH
+/// controllers can share one network. For a non-ECDH network pass the link key as `default_dev_key`
+/// and an empty `bonds`.
+pub fn start(network_id: u32, net_key: &[u8; 16], default_dev_key: &[u8; 16],
+             bonds: &[([u8; 8], [u8; 16])], session: u16) {
     critical_section::with(|_| {
         radio::take_for_link();
         for s in 1..SLOTS {
@@ -270,7 +294,11 @@ pub fn start(network_id: u32, net_key: &[u8; 16], dev_key: &[u8; 16], session: u
             let cnf = &mut *addr_of_mut!(CNF);
             cnf.0 = [0; 33];
             (*addr_of_mut!(NET_KEY)).copy_from_slice(net_key);
-            (*addr_of_mut!(DEV_KEY)).copy_from_slice(dev_key);
+            (*addr_of_mut!(DEFAULT_DEV_KEY)).copy_from_slice(default_dev_key);
+            let table = &mut *addr_of_mut!(BONDS);
+            let n = bonds.len().min(BOND_MAX);
+            table[..n].copy_from_slice(&bonds[..n]);
+            NBONDS = n;
             cnf.0[..16].copy_from_slice(net_key);
         }
         poke(CCM_INTENCLR, 0xFFFF_FFFF);
@@ -571,8 +599,9 @@ fn ccm_start(l: &mut Link) {
     };
     unsafe {
         let cnf = &mut *addr_of_mut!(CNF);
-        // Slot 0 is the connection/join (network key); data slots use the device key.
-        let key = if job.slot == 0 { &*addr_of!(NET_KEY) } else { &*addr_of!(DEV_KEY) };
+        // Slot 0 is the connection/join (network key); data slots use that controller's device key.
+        let key: &[u8; 16] =
+            if job.slot == 0 { &*addr_of!(NET_KEY) } else { &l.slots[job.slot as usize].dev_key };
         cnf.0[..16].copy_from_slice(key);
         cnf.0[16..25].fill(0); // packet counter 0, direction 0
         cnf.0[25..31].copy_from_slice(&job.ts.to_le_bytes()[..6]);
@@ -709,7 +738,8 @@ fn assign_slot(l: &mut Link, id: &[u8; 8], right: bool) -> Option<u8> {
     let s = (1..SLOTS)
         .find(|&s| l.slots[s].used && l.slots[s].id == *id)
         .or_else(|| (1..SLOTS).find(|&s| !l.slots[s].used))?;
-    // A (re)joining device starts with fresh TL state and its motor off.
-    l.slots[s] = Slot { used: true, id: *id, last_frame: l.frame, right, ..EMPTY_SLOT };
+    // A (re)joining device starts with fresh TL state and its motor off. Pick its data key now.
+    let dev_key = dev_key_for(id);
+    l.slots[s] = Slot { used: true, id: *id, dev_key, last_frame: l.frame, right, ..EMPTY_SLOT };
     Some(s as u8)
 }

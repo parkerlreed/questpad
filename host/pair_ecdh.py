@@ -9,9 +9,16 @@ Touch Plus:
   - reg 0x15: reset into the main app.
 The host_id and network_key are host-chosen random values -- no Quest UICR key is needed.
 
-Put the MX Ink into pairing mode first, then run:
-  python3 pair_ecdh.py              # pair only (validates the device accepts our bond)
-  python3 pair_ecdh.py --link       # pair, then start the main link and watch for controller data
+Put the MX Ink / Touch Plus into pairing mode first, then run:
+  python3 pair_ecdh.py              # pair (fresh network) + save the bond + start the link
+  python3 pair_ecdh.py --add        # pair ANOTHER controller onto the SAME network (e.g. the left
+                                     # controller after the right): both then host at once, each
+                                     # with its own device key
+  python3 pair_ecdh.py --link       # also stream raw notifications after pairing
+
+Each ECDH controller derives its own device key, so to host both hands the dongle keeps one shared
+network (host_id + network_key) and a device key per controller, matched at join by the controller's
+8-byte id. --add reuses the saved network and appends the new controller.
 """
 import argparse
 import json
@@ -31,6 +38,26 @@ BOND_WRITE = 0x1D    # write: 8B IV + 24B AES-CCM(20B record)
 RESET = 0x15         # reset into the main app
 
 BOND_FILE = os.path.join(os.path.dirname(__file__), "pairing_ecdh.json")
+
+
+def id_bytes(controller_hex):
+    """The 8-byte main-link id from the 'controller' hex string (<id0 u32 LE><id1 u32 LE>)."""
+    return struct.pack("<II", int(controller_hex[:8], 16), int(controller_hex[8:], 16))
+
+
+def load_bonds():
+    """Load the saved network, migrating the old single-controller file format."""
+    if not os.path.exists(BOND_FILE):
+        return None
+    d = json.load(open(BOND_FILE))
+    if "controllers" in d:
+        return d
+    return {  # migrate the flat (single-controller) format
+        "host_id": d["host_id"],
+        "network_key": d["network_key"],
+        "controllers": [{"id": d["controller"], "device_key": d["device_key"],
+                         "paired_at": d.get("paired_at", "")}],
+    }
 
 
 def pair(b, *, host_id=None, network_key=None):
@@ -77,10 +104,22 @@ def pair(b, *, host_id=None, network_key=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--add", action="store_true",
+                    help="pair another controller onto the saved network (keeps the existing ones)")
     ap.add_argument("--link", action="store_true",
                     help="after pairing, start the main link and poll for controller data")
     ap.add_argument("--timeout", type=float, default=90.0, help="pairing-mode wait, seconds")
     args = ap.parse_args()
+
+    saved = load_bonds()
+    if args.add:
+        if not saved:
+            raise SystemExit(f"--add needs an existing bond; run without --add first ({BOND_FILE} is missing)")
+        host_id, network_key = saved["host_id"], bytes.fromhex(saved["network_key"])
+        print(f"adding to network host_id={host_id:#010x} "
+              f"(already bonded: {', '.join(c['id'] for c in saved['controllers']) or 'none'})")
+    else:
+        host_id, network_key = None, None  # fresh random network
 
     b = Bridge()
     print("dongle:", b.ping())
@@ -90,26 +129,26 @@ def main():
     print(f"connected id0={id0:#010x} id1={id1:#010x}")
     time.sleep(0.05)
 
-    host_id, network_key, device_key = pair(b)
+    host_id, network_key, device_key = pair(b, host_id=host_id, network_key=network_key)
+    controller = f"{id0:08x}{id1:08x}"
 
-    bond = {
-        "controller": f"{id0:08x}{id1:08x}",
-        "host_id": host_id,
-        "network_key": network_key.hex(),
-        "device_key": device_key.hex(),
-        "paired_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    controllers = [c for c in (saved["controllers"] if args.add else [])
+                   if c["id"] != controller]  # a re-pair of the same controller replaces its key
+    controllers.append({"id": controller, "device_key": device_key.hex(),
+                        "paired_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    bond = {"host_id": host_id, "network_key": network_key.hex(), "controllers": controllers}
     json.dump(bond, open(BOND_FILE, "w"), indent=2)
-    print(f"bond saved to {BOND_FILE}")
+    print(f"bond saved to {BOND_FILE} ({len(controllers)} controller(s) on this network)")
 
-    # Persist to dongle flash: it then re-hosts the stylus on its own at power-up (and the
+    # Persist to dongle flash: it then re-hosts the controllers on its own at power-up (and the
     # pairing page survives reflashing), so you don't need to re-pair each time.
-    stored = b.pair_store(host_id, network_key, device_key=device_key)
+    blist = [(id_bytes(c["id"]), bytes.fromhex(c["device_key"])) for c in controllers]
+    stored = b.pair_store_multi(host_id, network_key, blist)
     print("bond saved to the dongle flash (auto-hosts on boot)" if stored
           else "WARNING: saving the bond to the dongle failed")
 
     if not args.link:
-        return  # pair_store already started the link from flash
+        return  # pair_store_multi already started the link from flash
 
     # pair_store already started the link (net_key for the join, device_key for data).
     print("\nlink running from the stored bond...")
