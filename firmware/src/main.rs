@@ -73,6 +73,7 @@ const CMD_STATUS: u8 = 0x2E;
 const CMD_RAW_NOTIFY: u8 = 0x2F; // on u8: forward decrypted uplink payloads as EV_LINK_DATA (input RE)
 const CMD_PAD_SET: u8 = 0x30; // 13-byte gamepad report
 const CMD_PAIR_STORE_MULTI: u8 = 0x31; // network_id u32, net_key [16], n u8, n x (id [8], device_key [16])
+const CMD_RUMBLE_SLOT: u8 = 0x32; // slot u8, amplitude u8: buzz one device (0 = off)
 const CMD_FW_BEGIN: u8 = 0x70; // len u32
 const CMD_FW_DATA: u8 = 0x71; // off u32, data...
 const CMD_FW_COMMIT: u8 = 0x72; // len u32, crc32 u32
@@ -407,7 +408,8 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             let mut n = 5;
             for &(slot, right, _) in &slots {
                 out[n] = slot;
-                out[n + 1] = right as u8;
+                // bit0 = right hand, bit1 = this device is the MX Ink stylus.
+                out[n + 1] = right as u8 | ((gamepad::is_stylus(slot) as u8) << 1);
                 out[n + 2] = gamepad::battery(slot).unwrap_or(255);
                 n += 3;
             }
@@ -418,6 +420,7 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             return n;
         }
         CMD_RUMBLE if a.len() >= 2 => link::rumble(a[0], a[1]),
+        CMD_RUMBLE_SLOT if a.len() >= 2 => link::rumble_one(a[0], a[1]),
         CMD_RAW_NOTIFY if !a.is_empty() => {
             link::RAW_NOTIFY.store(a[0] != 0, core::sync::atomic::Ordering::Relaxed)
         }

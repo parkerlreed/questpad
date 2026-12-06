@@ -164,6 +164,10 @@ struct Link {
     ccm_t0: u32,
     /// Wanted haptic amplitude for the left / right controller.
     rumble: [u8; 2],
+    /// Per-slot rumble override (0 = use the per-hand `rumble`); for the GUI's per-device buzz.
+    /// Auto-expires at `rumble_slot_until` so the host fires one command and never has to reset it.
+    rumble_slot: [u8; SLOTS],
+    rumble_slot_until: [u32; SLOTS],
     /// Round-robin start for picking which slot gets this beacon's downlink.
     dl_next: usize,
     /// Last TL request seq (1..15). Devices echo the seq of the last beacon TL frame they saw,
@@ -189,6 +193,8 @@ static mut LINK: Link = Link {
     ccm_busy: false,
     ccm_t0: 0,
     rumble: [0; 2],
+    rumble_slot: [0; SLOTS],
+    rumble_slot_until: [0; SLOTS],
     dl_next: 1,
     seq: 0,
     stats: Stats {
@@ -286,6 +292,8 @@ pub fn start(network_id: u32, net_key: &[u8; 16], default_dev_key: &[u8; 16],
             ccm_busy: false,
             ccm_t0: 0,
             rumble: [0; 2],
+            rumble_slot: [0; SLOTS],
+            rumble_slot_until: [0; SLOTS],
             dl_next: 1,
             seq: 0,
             stats: Stats::default(),
@@ -403,7 +411,9 @@ fn next_beacon(l: &mut Link) {
 fn next_downlink(l: &mut Link) -> Option<(usize, Down)> {
     for i in 0..SLOTS - 1 {
         let s = 1 + (l.dl_next - 1 + i) % (SLOTS - 1);
-        let (rumble, frame) = (l.rumble, l.frame);
+        let frame = l.frame;
+        let per_slot = if l.rumble_slot_until[s].wrapping_sub(frame) as i32 > 0 { l.rumble_slot[s] } else { 0 };
+        let rumble = l.rumble;
         let seq = l.seq % 15 + 1;
         let slot = &mut l.slots[s];
         if !slot.used {
@@ -411,7 +421,14 @@ fn next_downlink(l: &mut Link) -> Option<(usize, Down)> {
         }
         if slot.pending.is_none() {
             let buzzing = (slot.buzz_until.wrapping_sub(frame) as i32) > 0;
-            let want = if buzzing { crate::settings::get().buzz_amp } else { rumble[slot.right as usize] };
+            // Per-slot override (GUI buzz) wins; then the confirmation buzz; then the per-hand rumble.
+            let want = if per_slot != 0 {
+                per_slot
+            } else if buzzing {
+                crate::settings::get().buzz_amp
+            } else {
+                rumble[slot.right as usize]
+            };
             let mut next = slot.custom.take();
             if next.is_none() && want != slot.haptic_done {
                 let mut d = Down { reg: REG_HAPTIC, read: false, len: 1, data: [0; DL_MAX], seq: 0, tries: 0, haptic: Some(want) };
@@ -464,6 +481,20 @@ pub fn power_off_all() {
 /// Set the haptic amplitude (0 = off) of the left and right controllers.
 pub fn rumble(left: u8, right: u8) {
     critical_section::with(|_| link().rumble = [left, right])
+}
+
+/// Buzz one slot's motor at `amp` for ~0.4 s then auto-stop. Lets the GUI buzz a single device,
+/// which the two-channel `rumble` can't when controllers share a hand. Fire-and-forget: the host
+/// sends one command and the override expires on its own.
+pub fn rumble_one(slot: u8, amp: u8) {
+    critical_section::with(|_| {
+        let l = link();
+        let frame = l.frame;
+        if (slot as usize) < SLOTS {
+            l.rumble_slot[slot as usize] = amp;
+            l.rumble_slot_until[slot as usize] = frame.wrapping_add(if amp != 0 { 200 } else { 0 });
+        }
+    })
 }
 
 /// Queue a register write (or read, answered in an uplink) for the device in `slot`.

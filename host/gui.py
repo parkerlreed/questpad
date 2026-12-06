@@ -152,7 +152,7 @@ class App:
         root.minsize(560, 0)
         self.events = queue.Queue()
         self.worker = Worker(self.events)
-        self.hands = {}  # slot -> (side, Hand)
+        self.hands = {}  # slot -> (side, is_stylus, Hand)
         self.settings = None
         self.connected = False
         self.version = ""
@@ -176,9 +176,10 @@ class App:
                                  off_on_suspend=1, imu_map_x=0, imu_map_y=0x82, imu_map_z=1, touch_left=7,
                                  touch_right=7, touch_both=0, touch_hold_10ms=15, touch_pct=60))
         self._on_status(dict(mode="DS4", paired=True, pair_state="idle",
-                             controllers=[(1, "left", 100), (2, "right", 80)]))
-        self.ctl_rows["left"][2].set(".Y.. stick  +12, +71  trig   0  grip  86")
-        self.ctl_rows["right"][2].set("A... stick   +0,  +0  trig  64  grip   0")
+                             controllers=[(1, "left", 100), (2, "right", 80), (3, "right", 90)],
+                             stylus={3: True}))
+        self.ctl_rows[1]["inputs"].set(".Y.. stick  +12, +71  trig   0  grip  86")
+        self.ctl_rows[2]["inputs"].set("A... stick   +0,  +0  trig  64  grip   0")
         self.motion_var.set(1)
         self.motion_status.set(f"On at {dsu.HOST}:{dsu.PORT} - 1 emulator connected - slot 1: right, slot 2: left")
 
@@ -194,23 +195,32 @@ class App:
         self.status_var = tk.StringVar(value="Looking for the dongle...")
         ttk.Label(top, textvariable=self.status_var, font=("TkDefaultFont", 12, "bold")).pack(side="left")
 
-        # Controllers
+        # Controllers: one row per *connected* device, filled top-to-bottom (two Touch + the MX Ink
+        # stylus can host at once). Unused rows are hidden. Rumble is per hand (left/right), not per
+        # device, so the Buzz button buzzes that device's side.
         ctl = ttk.LabelFrame(main, text="Controllers", padding=6)
         ctl.pack(fill="x", **pad)
-        self.ctl_rows = {}
-        for i, side in enumerate(("left", "right")):
-            name = ttk.Label(ctl, text=side.capitalize(), width=6)
-            name.grid(row=i, column=0, sticky="w")
-            state = tk.StringVar(value="not connected")
-            ttk.Label(ctl, textvariable=state, width=16).grid(row=i, column=1, sticky="w")
-            batt = ttk.Progressbar(ctl, length=80, maximum=100)
-            batt.grid(row=i, column=2, padx=6)
+        self.ctl_rows = []  # by display position
+        self.slot_row = {}  # slot -> display position
+        MAX_ROWS = 4
+        for i in range(MAX_ROWS):
+            rowf = ttk.Frame(ctl)
+            name = tk.StringVar(value="")
+            state = tk.StringVar(value="")
             inputs = tk.StringVar(value="")
-            ttk.Label(ctl, textvariable=inputs, font=("TkFixedFont", 10), width=34).grid(row=i, column=3, sticky="w")
-            ttk.Button(ctl, text="Buzz", width=6, command=lambda s=side: self._buzz(s)).grid(row=i, column=4)
-            self.ctl_rows[side] = (state, batt, inputs)
-        ttk.Button(ctl, text="Turn off controllers", command=self._power_off).grid(row=2, column=0, columnspan=3,
-                                                                                  sticky="w", pady=(6, 0))
+            ttk.Label(rowf, textvariable=name, width=9).pack(side="left")
+            ttk.Label(rowf, textvariable=state, width=16).pack(side="left")
+            batt = ttk.Progressbar(rowf, length=80, maximum=100)
+            batt.pack(side="left", padx=6)
+            ttk.Label(rowf, textvariable=inputs, font=("TkFixedFont", 10), width=34).pack(side="left")
+            ttk.Button(rowf, text="Buzz", width=6, command=lambda i=i: self._buzz_row(i)).pack(side="left", padx=4)
+            rowf.grid(row=i, column=0, sticky="w")
+            rowf.grid_remove()  # shown only when a device occupies this row
+            self.ctl_rows.append(dict(frame=rowf, name=name, state=state, inputs=inputs, batt=batt, slot=None))
+        self.no_ctl = ttk.Label(ctl, text="No controllers connected.")
+        self.no_ctl.grid(row=0, column=0, sticky="w")
+        ttk.Button(ctl, text="Turn off controllers", command=self._power_off).grid(
+            row=MAX_ROWS, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         # Pairing
         pr = ttk.LabelFrame(main, text="Pairing", padding=6)
@@ -344,27 +354,36 @@ class App:
         mode = st["mode"]
         paired = "paired" if st["paired"] else "not paired yet"
         self.status_var.set(f"Connected - {mode} mode, {paired}")
-        seen = set()
-        for slot, side, battery in st["controllers"]:
-            seen.add(side)
-            if slot not in self.hands or self.hands[slot][0] != side:
-                self.hands[slot] = (side, Hand())
-            state, batt, _ = self.ctl_rows[side]
+        stylus_map = st.get("stylus", {})
+        devices = sorted(st["controllers"], key=lambda c: c[0])  # fill rows top-to-bottom, by slot
+        self.slot_row = {}
+        for i, row in enumerate(self.ctl_rows):
+            if i >= len(devices):
+                row["slot"] = None
+                row["inputs"].set("")
+                row["frame"].grid_remove()
+                continue
+            slot, side, battery = devices[i]
+            is_sty = stylus_map.get(slot, False)
+            if slot not in self.hands or self.hands[slot][0] != side or self.hands[slot][1] != is_sty:
+                self.hands[slot] = (side, is_sty, Hand())
+            row["slot"] = slot
+            self.slot_row[slot] = i
+            row["name"].set("Stylus" if is_sty else side.capitalize())
             flags = st.get("flags", {}).get(slot, 0)
             text = f"connected ({battery}%)" if battery is not None else "connected"
             if flags & Bridge.STATUS_DEAD_BATTERY:
                 text = "battery dead, turning off"
             elif flags & Bridge.STATUS_STANDBY:
                 text += ", standby"
-            state.set(text)
-            batt["value"] = battery or 0
-        for side, (state, batt, inputs) in self.ctl_rows.items():
-            if side not in seen:
-                state.set("not connected")
-                batt["value"] = 0
-                inputs.set("")
-        live = {slot for slot, _, _ in st["controllers"]}
-        self.hands = {s: h for s, h in self.hands.items() if s in live}
+            row["state"].set(text)
+            row["batt"]["value"] = battery or 0
+            row["frame"].grid()
+        if devices:
+            self.no_ctl.grid_remove()
+        else:
+            self.no_ctl.grid()
+        self.hands = {s: h for s, h in self.hands.items() if s in {d[0] for d in devices}}
         ps = st["pair_state"]
         if ps in ("waiting", "writing"):
             self.pair_var.set(PAIR_TEXT[ps])
@@ -378,13 +397,17 @@ class App:
             ps = Bridge.PAIR_STATES[f[1]] if f[1] < len(Bridge.PAIR_STATES) else ""
             self.pair_var.set(PAIR_TEXT.get(ps, ps))
         elif f[0] == 0xA1 and f[3] and f[1] in self.hands:
+            side, is_sty, h = self.hands[f[1]]
+            i = self.slot_row.get(f[1])
+            if is_sty or i is None:
+                return  # the stylus uses a different (id-20) report; skip the Touch readout
+            row = self.ctl_rows[i]
             p = f[4:]
             if len(p) > 3 + LOG_ITEM_LEN and p[2] & 0x40:
-                side, h = self.hands[f[1]]
                 h.update(p[3 + LOG_ITEM_LEN:])
                 names = "ABS*" if side == "right" else "XYS*"
                 btn = "".join(n if h.buttons >> i & 1 else "." for i, n in enumerate(names))
-                self.ctl_rows[side][2].set(
+                row["inputs"].set(
                     f"{btn} stick {h.stick[0] // 330:+4d},{h.stick[1] // 330:+4d}  "
                     f"trig {h.trigger * 100 // 4095:3d}  grip {h.grip * 100 // 4095:3d}")
 
@@ -396,15 +419,14 @@ class App:
             return False
         return True
 
-    def _buzz(self, side):
-        if not self._need():
+    def _buzz_row(self, i):
+        if not self._need() or i >= len(self.ctl_rows):
             return
-
-        def go(b):
-            b.rumble(*((200, 0) if side == "left" else (0, 200)))
-            time.sleep(0.4)
-            b.rumble(0, 0)
-        self.worker.call(go)
+        slot = self.ctl_rows[i]["slot"]
+        if slot is None:
+            return
+        # Fire-and-forget: the firmware auto-stops after ~0.4 s, so we don't block the worker thread.
+        self.worker.call(lambda b: b.rumble_slot(slot, 200))
 
     def _power_off(self):
         if self._need():

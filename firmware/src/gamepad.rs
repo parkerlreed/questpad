@@ -461,6 +461,9 @@ pub fn link_notifications(slot: u8, mut buf: &[u8]) {
                 changed |= h.battery != Some(d[0]);
                 h.battery = Some(d[0].min(100));
             }
+            // NOTE: the MX Ink stylus has no id-0 battery chunk. Its id-11 chunk is static
+            // (e.g. 35 82 00 00 13 ..; unchanged while charging), so it is device info, not battery.
+            // The real charge is likely a TL register read (as the Logitech app does) -- TODO.
             1 if len >= 18 => {
                 let mut accel = [i16_at(6), i16_at(8), i16_at(10)];
                 let mut gyro = [i16_at(12), i16_at(14), i16_at(16)];
@@ -642,9 +645,11 @@ fn build() -> Pad {
         let b = h.buttons;
         let (x, y) = stick(h.stick, deadzone);
         if h.stylus {
-            // MX Ink: fixed mapping, independent of single/combined mode.
-            p.rt = trigger(h.trigger); // tip pressure
-            p.lt = trigger(h.grip); // side pressure
+            // MX Ink: fixed mapping, independent of single/combined mode. Merge triggers with max()
+            // so a controller sharing the pad (its trigger resting at 0) can't wipe the pressures,
+            // whatever slot order the stylus and controllers rejoin in.
+            p.rt = p.rt.max(trigger(h.trigger)); // tip pressure
+            p.lt = p.lt.max(trigger(h.grip)); // side pressure
             if b & 0x01 != 0 {
                 p.buttons |= BTN_A;
             }
@@ -663,8 +668,8 @@ fn build() -> Pad {
                     p.buttons |= out;
                 }
             }
-            p.rt = trigger(h.trigger);
-            p.lt = trigger(h.grip);
+            p.rt = p.rt.max(trigger(h.trigger));
+            p.lt = p.lt.max(trigger(h.grip));
             p.lx = x;
             p.ly = y;
         } else {
@@ -681,11 +686,11 @@ fn build() -> Pad {
                 p.buttons |= bumper;
             }
             if side == Side::Left {
-                p.lt = trigger(h.trigger);
+                p.lt = p.lt.max(trigger(h.trigger));
                 p.lx = x;
                 p.ly = y;
             } else {
-                p.rt = trigger(h.trigger);
+                p.rt = p.rt.max(trigger(h.trigger));
                 p.rx = x;
                 p.ry = y;
             }

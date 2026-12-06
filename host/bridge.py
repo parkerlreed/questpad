@@ -223,6 +223,10 @@ class Bridge:
         """Haptic amplitude 0..255 per controller (same path as the HID output report)."""
         self.send(bytes([0x25, left, right]))
 
+    def rumble_slot(self, slot, amp):
+        """Buzz a single device by slot (0 = off); works when controllers share a hand."""
+        self.send(bytes([0x32, slot, amp]))
+
     def link_request(self, slot, reg, data=b"", read=False):
         """Queue a TL register write/read for the controller in `slot`; True if queued."""
         self.send(bytes([0x26, slot, reg, int(read)]) + bytes(data))
@@ -298,11 +302,14 @@ class Bridge:
     @classmethod
     def parse_status(cls, f):
         n = f[4]
-        ctl = [(f[i], "right" if f[i + 1] else "left", None if f[i + 2] == 255 else f[i + 2])
+        # byte f[i+1]: bit0 = right hand, bit1 = MX Ink stylus.
+        ctl = [(f[i], "right" if f[i + 1] & 1 else "left", None if f[i + 2] == 255 else f[i + 2])
                for i in range(5, 5 + 3 * n, 3)]
+        stylus = {f[i]: bool(f[i + 1] & 2) for i in range(5, 5 + 3 * n, 3)}
         flags = dict(zip((c[0] for c in ctl), f[5 + 3 * n : 5 + 4 * n])) if len(f) >= 5 + 4 * n else {}
         return dict(mode=cls.MODES[f[1]] if f[1] < len(cls.MODES) else f[1], paired=bool(f[2]),
-                    pair_state=cls.PAIR_STATES[f[3]] if f[3] < 7 else f[3], controllers=ctl, flags=flags)
+                    pair_state=cls.PAIR_STATES[f[3]] if f[3] < 7 else f[3], controllers=ctl, flags=flags,
+                    stylus=stylus)
 
     def pair_start(self):
         """Pair a controller from the dongle (or cancel pairing). Progress arrives as 0xA7 frames."""
