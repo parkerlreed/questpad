@@ -206,6 +206,12 @@ static mut LINK: Link = Link {
 #[repr(C, align(4))]
 struct CcmCnf([u8; 33]);
 static mut CNF: CcmCnf = CcmCnf([0; 33]);
+/// Connection/join (slot 0) uses the network key; data slots (1..) use the device key.
+/// For non-ECDH controllers both are the same link key, so behaviour is unchanged.
+static mut NET_KEY: [u8; 16] = [0; 16];
+static mut DEV_KEY: [u8; 16] = [0; 16];
+/// Debug: forward decrypted uplink payloads to the host (EV_LINK_DATA) for input decoding.
+pub static RAW_NOTIFY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static mut SCRATCH: [u32; 68] = [0; 68];
 static mut RX: [[u8; radio::BUF_LEN]; NBUF] = [[0; radio::BUF_LEN]; NBUF];
 static mut PLAIN: [u8; radio::BUF_LEN] = [0; radio::BUF_LEN];
@@ -228,8 +234,10 @@ fn peek(addr: u32) -> u32 {
 
 // ---- thread-mode API ----
 
-/// Start hosting network `network_id` (pairing record) with `key` (link key).
-pub fn start(network_id: u32, key: &[u8; 16], session: u16) {
+/// Start hosting network `network_id` with the connection key `net_key` (slot-0 join /
+/// connection requests) and the data key `dev_key` (device uplinks in slots 1..). For
+/// non-ECDH controllers pass the same link key for both.
+pub fn start(network_id: u32, net_key: &[u8; 16], dev_key: &[u8; 16], session: u16) {
     critical_section::with(|_| {
         radio::take_for_link();
         for s in 1..SLOTS {
@@ -261,7 +269,9 @@ pub fn start(network_id: u32, key: &[u8; 16], session: u16) {
         unsafe {
             let cnf = &mut *addr_of_mut!(CNF);
             cnf.0 = [0; 33];
-            cnf.0[..16].copy_from_slice(key);
+            (*addr_of_mut!(NET_KEY)).copy_from_slice(net_key);
+            (*addr_of_mut!(DEV_KEY)).copy_from_slice(dev_key);
+            cnf.0[..16].copy_from_slice(net_key);
         }
         poke(CCM_INTENCLR, 0xFFFF_FFFF);
         poke(CCM + 0x008, 1); // TASKS_STOP
@@ -561,6 +571,9 @@ fn ccm_start(l: &mut Link) {
     };
     unsafe {
         let cnf = &mut *addr_of_mut!(CNF);
+        // Slot 0 is the connection/join (network key); data slots use the device key.
+        let key = if job.slot == 0 { &*addr_of!(NET_KEY) } else { &*addr_of!(DEV_KEY) };
+        cnf.0[..16].copy_from_slice(key);
         cnf.0[16..25].fill(0); // packet counter 0, direction 0
         cnf.0[25..31].copy_from_slice(&job.ts.to_le_bytes()[..6]);
         cnf.0[31..33].copy_from_slice(&l.session.to_le_bytes());
@@ -648,7 +661,17 @@ fn uplink(l: &mut Link, job: Job, mic_ok: bool) {
     }
     // [slot][tl id][0x40 | seq][log item 4][notification entries...]
     if p.len() > 7 && p[2] & TL_NOTIFICATION != 0 {
-        crate::gamepad::link_notifications(slot, &p[7..]);
+        if RAW_NOTIFY.load(core::sync::atomic::Ordering::Relaxed) && l.frame & 3 == 0 {
+            let mut data = heapless::Vec::new();
+            let _ = data.extend_from_slice(p);
+            let _ = EVENTS.try_send(Event::LinkData { slot, rssi, mic_ok: true, data });
+        }
+        // MX Ink / Touch Plus chunks start at byte 3; legacy Quest 1/2 Touch at byte 7. Auto-detected
+        // per slot (the stylus is always 3) so a Quest 3 Touch Plus decodes without a device-type table.
+        let off = crate::gamepad::notif_offset(slot, p);
+        if off <= p.len() {
+            crate::gamepad::link_notifications(slot, &p[off..]);
+        }
         match crate::gamepad::power_policy(slot, l.frame) {
             crate::gamepad::PowerAction::ArmAll => {
                 for s in 1..SLOTS {

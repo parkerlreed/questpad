@@ -8,8 +8,8 @@
 use core::ptr::{read_volatile, write_volatile};
 
 const PAGE: u32 = 0xDF000;
-const MAGIC: u32 = 0x3152_5051; // "QPR1"
-const WORDS: usize = 7; // magic, network_id, key[16], crc
+const MAGIC: u32 = 0x3252_5051; // "QPR2"
+const WORDS: usize = 11; // magic, network_id, key[16], device_key[16], crc
 
 const NVMC_READY: u32 = 0x4001_E400;
 const NVMC_CONFIG: u32 = 0x4001_E504;
@@ -18,7 +18,14 @@ const NVMC_ERASEPAGE: u32 = 0x4001_E508;
 #[derive(Clone, Copy)]
 pub struct Pairing {
     pub network_id: u32,
+    /// Connection/network key: slot-0 join (and, for non-ECDH controllers, data too).
     pub key: [u8; 16],
+    /// Data key: device uplinks for ECDH controllers (= `key` for Quest 1/2 Touch).
+    pub device_key: [u8; 16],
+}
+
+fn key_word(k: &[u8; 16], i: usize) -> u32 {
+    u32::from_le_bytes([k[4 * i], k[4 * i + 1], k[4 * i + 2], k[4 * i + 3]])
 }
 
 fn words(p: &Pairing) -> [u32; WORDS] {
@@ -26,9 +33,10 @@ fn words(p: &Pairing) -> [u32; WORDS] {
     w[0] = MAGIC;
     w[1] = p.network_id;
     for i in 0..4 {
-        w[2 + i] = u32::from_le_bytes([p.key[4 * i], p.key[4 * i + 1], p.key[4 * i + 2], p.key[4 * i + 3]]);
+        w[2 + i] = key_word(&p.key, i);
+        w[6 + i] = key_word(&p.device_key, i);
     }
-    w[6] = checksum(&w[..6]);
+    w[10] = checksum(&w[..10]);
     w
 }
 
@@ -48,7 +56,8 @@ pub fn generate() -> Pairing {
         let transitions = (id ^ (id >> 1)) & 0x7FFF_FFFF;
         let has_run = (0..27).any(|i| (id >> i) & 0x3F == 0 || (id >> i) & 0x3F == 0x3F);
         if transitions.count_ones() >= 10 && !has_run && id != crate::radio::ADV_BASE {
-            return Pairing { network_id: id, key };
+            // Non-ECDH controllers use one link key for both roles.
+            return Pairing { network_id: id, key, device_key: key };
         }
     }
 }
@@ -80,14 +89,16 @@ pub fn load() -> Option<Pairing> {
     for (i, x) in w.iter_mut().enumerate() {
         *x = unsafe { read_volatile((PAGE + 4 * i as u32) as *const u32) };
     }
-    if w[0] != MAGIC || w[6] != checksum(&w[..6]) {
+    if w[0] != MAGIC || w[10] != checksum(&w[..10]) {
         return None;
     }
     let mut key = [0u8; 16];
+    let mut device_key = [0u8; 16];
     for i in 0..4 {
         key[4 * i..4 * i + 4].copy_from_slice(&w[2 + i].to_le_bytes());
+        device_key[4 * i..4 * i + 4].copy_from_slice(&w[6 + i].to_le_bytes());
     }
-    Some(Pairing { network_id: w[1], key })
+    Some(Pairing { network_id: w[1], key, device_key })
 }
 
 fn wait_ready() {
@@ -109,5 +120,5 @@ pub fn store(p: &Pairing) -> bool {
         }
         write_volatile(NVMC_CONFIG as *mut u32, 0);
     });
-    load().is_some_and(|q| q.network_id == p.network_id && q.key == p.key)
+    load().is_some_and(|q| q.network_id == p.network_id && q.key == p.key && q.device_key == p.device_key)
 }

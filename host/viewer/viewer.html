@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MX Ink — live orientation</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; background: #0e1116; color: #e6edf3;
+         font: 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #c { position: fixed; inset: 0; display: block; }
+  #hud { position: fixed; top: 16px; left: 16px; width: 230px; padding: 14px 16px;
+         background: rgba(22,27,34,.82); border: 1px solid #30363d; border-radius: 12px;
+         backdrop-filter: blur(8px); user-select: none; }
+  h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: .3px; }
+  .sub { color: #8b949e; font-size: 12px; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin: 7px 0; }
+  .lbl { color: #8b949e; }
+  .bar { position: relative; height: 10px; border-radius: 6px; background: #21262d; overflow: hidden; margin: 5px 0 11px; }
+  .fill { position: absolute; inset: 0 100% 0 0; border-radius: 6px; transition: right .05s linear; }
+  .tip .fill { background: linear-gradient(90deg,#1f6feb,#58a6ff); }
+  .side .fill { background: linear-gradient(90deg,#238636,#3fb950); }
+  .btns { display: flex; gap: 8px; margin-top: 4px; }
+  .dot { flex: 1; text-align: center; padding: 6px 0; border-radius: 8px; background: #21262d;
+         color: #8b949e; font-weight: 600; transition: all .06s; }
+  .dot.on { background: #58a6ff; color: #0e1116; box-shadow: 0 0 12px #58a6ff88; }
+  .dot.meta.on { background: #d2a8ff; box-shadow: 0 0 12px #d2a8ff88; }
+  #status { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #f85149; margin-right: 6px; }
+  #status.live { background: #3fb950; box-shadow: 0 0 8px #3fb950; }
+  button { margin-top: 12px; width: 100%; padding: 8px; border: 1px solid #30363d; border-radius: 8px;
+           background: #21262d; color: #e6edf3; cursor: pointer; font: inherit; }
+  button:hover { background: #30363d; }
+  .fps { color: #8b949e; font-size: 11px; text-align: right; margin-top: 8px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <h1>MX Ink</h1>
+  <div class="sub"><span id="status"></span><span id="statusText">connecting…</span></div>
+
+  <div class="row"><span class="lbl">Tip pressure</span><span id="tipv">0</span></div>
+  <div class="bar tip"><div class="fill" id="tipbar"></div></div>
+  <div class="row"><span class="lbl">Side pressure</span><span id="sidev">0</span></div>
+  <div class="bar side"><div class="fill" id="sidebar"></div></div>
+
+  <div class="btns">
+    <div class="dot" id="btnA">A</div>
+    <div class="dot" id="btnB">B</div>
+    <div class="dot meta" id="btnM">Meta</div>
+  </div>
+  <button id="recenter">Recenter orientation</button>
+  <div class="fps" id="fps"></div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.161.0/examples/jsm/"
+}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0e1116);
+
+// Image-based lighting so PBR (even over-metallic) materials actually render.
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 100);
+camera.position.set(0.6, 0.35, 0.9);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.target.set(0, 0, 0);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x404654, 1.1));
+const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(2, 3, 2); scene.add(key);
+const rim = new THREE.DirectionalLight(0x88aaff, 1.0); rim.position.set(-2, 1, -2); scene.add(rim);
+scene.add(new THREE.GridHelper(2, 20, 0x30363d, 0x21262d));
+
+// pivot the model rotates around; the GLB is centered + scaled into it
+const pivot = new THREE.Group();
+scene.add(pivot);
+
+new GLTFLoader().load('mx_ink.glb', (gltf) => {
+  const model = gltf.scene;
+  // trimesh exports fully-metallic materials (black without IBL); make them read the albedo.
+  model.traverse((o) => {
+    if (o.isMesh && o.material) {
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if ('metalness' in m) m.metalness = 0.15;
+        if ('roughness' in m) m.roughness = 0.65;
+        if (m.map) m.map.colorSpace = THREE.SRGBColorSpace;
+        m.needsUpdate = true;
+      }
+      o.geometry.computeVertexNormals?.();
+    }
+  });
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const scale = 0.5 / Math.max(size.x, size.y, size.z);   // fit to ~0.5 units
+  model.position.sub(center);                              // center on its centroid
+  const holder = new THREE.Group();
+  holder.add(model);
+  holder.scale.setScalar(scale);
+  pivot.add(holder);
+}, undefined, (e) => { console.error(e); statusText.textContent = 'model load failed'; });
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ---- live orientation over SSE ----
+const incoming = new THREE.Quaternion();
+let offset = new THREE.Quaternion();           // recenter offset
+const statusEl = document.getElementById('status');
+const statusText = document.getElementById('statusText');
+const tipbar = document.getElementById('tipbar'), sidebar = document.getElementById('sidebar');
+const tipv = document.getElementById('tipv'), sidev = document.getElementById('sidev');
+const btnA = document.getElementById('btnA'), btnB = document.getElementById('btnB'), btnM = document.getElementById('btnM');
+const fpsEl = document.getElementById('fps');
+
+const es = new EventSource('/stream');
+es.onmessage = (ev) => {
+  const s = JSON.parse(ev.data);
+  incoming.set(s.q[0], s.q[1], s.q[2], s.q[3]);
+  const live = s.connected && s.fps > 0;
+  statusEl.classList.toggle('live', live);
+  statusText.textContent = live ? 'live' : 'no stylus data';
+  const tip = s.tip / 4095, side = s.side / 4095;
+  tipbar.style.right = (100 - tip * 100) + '%';
+  sidebar.style.right = (100 - side * 100) + '%';
+  tipv.textContent = s.tip; sidev.textContent = s.side;
+  btnA.classList.toggle('on', !!(s.buttons & 0x01));
+  btnB.classList.toggle('on', !!(s.buttons & 0x02));
+  btnM.classList.toggle('on', !!(s.buttons & 0x04));
+  fpsEl.textContent = 'IMU ' + s.fps + ' Hz';
+};
+es.onerror = () => { statusEl.classList.remove('live'); statusText.textContent = 'server disconnected'; };
+
+document.getElementById('recenter').onclick = () => { offset.copy(incoming).invert(); };
+
+// Body-frame correction to align the model's axes with the IMU's. Adjust live with keys:
+//   X / Y / Z  rotate +90 about that model axis  (Shift = -90),  0 = reset.
+// The HUD shows the current value so it can be baked in as the default.
+let bodyFix = new THREE.Quaternion();
+const _axis = { x: new THREE.Vector3(1,0,0), y: new THREE.Vector3(0,1,0), z: new THREE.Vector3(0,0,1) };
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === '0') { bodyFix.identity(); }
+  else if ('xyz'.includes(k)) {
+    const step = new THREE.Quaternion().setFromAxisAngle(_axis[k], (e.shiftKey ? -1 : 1) * Math.PI/2);
+    bodyFix.multiply(step);
+  } else return;
+  const a = bodyFix.toArray().map(v => +v.toFixed(3));
+  fpsEl.dataset.fix = 'axisFix [' + a.join(', ') + ']';
+  console.log('bodyFix', a);
+});
+
+const q = new THREE.Quaternion();
+function animate() {
+  requestAnimationFrame(animate);
+  q.copy(offset).multiply(incoming).multiply(bodyFix);   // world offset * sensor * body fix
+  pivot.quaternion.slerp(q, 0.4);   // light smoothing
+  controls.update();
+  renderer.render(scene, camera);
+  if (fpsEl.dataset.fix) fpsEl.textContent = fpsEl.textContent.split(' · ')[0] + ' · ' + fpsEl.dataset.fix;
+}
+animate();
+</script>
+</body>
+</html>

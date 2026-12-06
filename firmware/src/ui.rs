@@ -135,7 +135,7 @@ pub async fn pair_task() -> ! {
         // Back to hosting the main link (the new controller joins it right away).
         radio::stop();
         if let Some(p) = pairing::load() {
-            link::start(p.network_id, &p.key, link::SESSION);
+            link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
         }
         FLASH.signal(if result == PairState::Done { Flash::Ok } else { Flash::Fail });
     }
@@ -200,6 +200,7 @@ fn mode_color(m: Mode) -> (u16, u16, u16) {
         Mode::Hid => (0, 450, 0),
         Mode::Ds4 => (0, 0, 1000),
         Mode::XInput => (1000, 0, 1000),
+        Mode::Mouse => (0, 450, 700), // cyan
     }
 }
 

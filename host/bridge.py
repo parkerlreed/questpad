@@ -199,8 +199,12 @@ class Bridge:
     LINK_STATS = ("frames", "rx_crc_ok", "rx_crc_bad", "mic_ok", "mic_bad", "joins", "late", "ccm_max_us",
                   "dl_ok", "dl_fail")
 
-    def link_start(self, network_id, link_key, session=0x5155):
-        self.send(struct.pack("<BI", 0x20, network_id) + bytes(link_key) + struct.pack("<H", session))
+    def link_start(self, network_id, link_key, session=0x5155, dev_key=None):
+        """net/link key for the slot-0 join; optional dev_key for ECDH data uplinks."""
+        p = struct.pack("<BI", 0x20, network_id) + bytes(link_key)
+        if dev_key is not None:
+            p += bytes(dev_key)
+        self.send(p + struct.pack("<H", session))
 
     def link_stats(self):
         self.send(b"\x21")
@@ -211,6 +215,10 @@ class Bridge:
         n = (len(f) - 1) // 4
         return dict(zip(cls.LINK_STATS, struct.unpack_from(f"<{n}I", f, 1)))
 
+    def raw_notify(self, on=True):
+        """Debug: forward decrypted uplink payloads as EV_LINK_DATA (0xA1) for input RE."""
+        self.send(bytes([0x2F, int(on)]))
+
     def rumble(self, left, right):
         """Haptic amplitude 0..255 per controller (same path as the HID output report)."""
         self.send(bytes([0x25, left, right]))
@@ -220,9 +228,13 @@ class Bridge:
         self.send(bytes([0x26, slot, reg, int(read)]) + bytes(data))
         return bool(self._wait(0x93)[1])
 
-    def pair_store(self, network_id, link_key):
-        """Save the pairing in dongle flash (it then hosts the link standalone from power-up)."""
-        self.send(struct.pack("<BI", 0x22, network_id) + bytes(link_key))
+    def pair_store(self, network_id, link_key, device_key=None):
+        """Save the pairing in dongle flash (it then hosts the link standalone from power-up).
+        Pass device_key for an ECDH controller (MX Ink); omit it for Quest 1/2 Touch."""
+        p = struct.pack("<BI", 0x22, network_id) + bytes(link_key)
+        if device_key is not None:
+            p += bytes(device_key)
+        self.send(p)
         f = self._wait(0xF0, timeout=2.0)
         return bool(f[2])
 
@@ -248,7 +260,7 @@ class Bridge:
                 "imu_map_z", "touch_left", "touch_right", "touch_both",
                 "touch_hold_10ms",  # touch_*: firmware 1.1.0+
                 "touch_pct")  # 1.2.0+
-    MODES = ("HID", "DS4", "XInput")
+    MODES = ("HID", "DS4", "XInput", "Mouse")
     STATUS_DEAD_BATTERY, STATUS_STANDBY = 0x01, 0x10  # controller status flags (status()["flags"])
     PAIR_STATES = ("idle", "waiting", "writing", "done", "failed", "timed out", "cancelled")
 

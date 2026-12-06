@@ -61,6 +61,9 @@ pub struct Pad {
 /// Latest pad state for the active USB mode's encoder.
 pub static PAD: Signal<CriticalSectionRawMutex, Pad> = Signal::new();
 
+/// Latest air-mouse report (Mouse mode): [buttons][dx i8][dy i8][wheel i8]. Signalled per IMU sample.
+pub static MOUSE: Signal<CriticalSectionRawMutex, [u8; 4]> = Signal::new();
+
 /// Whether the link drives the gamepad; a host CMD_PAD_SET takes over (HID mode) until the link restarts.
 pub static AUTO: AtomicBool = AtomicBool::new(true);
 
@@ -194,6 +197,8 @@ pub enum Side {
 #[derive(Clone, Copy)]
 struct Hand {
     side: Option<Side>,
+    /// MX Ink stylus: decode id-20 (tip/side pressure + buttons) instead of Touch notifications.
+    stylus: bool,
     buttons: u8,
     touch: u8,
     stick: (i16, i16),
@@ -215,6 +220,7 @@ const STATUS_DEAD_BATTERY: u8 = 0x01;
 
 const IDLE: Hand = Hand {
     side: None,
+    stylus: false,
     buttons: 0,
     touch: 0,
     stick: (0, 0),
@@ -252,15 +258,74 @@ fn hands() -> &'static mut [Hand; 5] {
     unsafe { &mut *core::ptr::addr_of_mut!(HANDS) }
 }
 
+/// Detected notification-chunk offset per slot (0 = not yet detected). Quest-3-era devices
+/// (MX Ink, Touch Plus) pack chunks right after the 3-byte transport header; legacy Quest 1/2
+/// Touch insert a 4-byte log item first (byte 7).
+static mut NOTIF_OFF: [u8; 5] = [0; 5];
+
+fn notif_off() -> &'static mut [u8; 5] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NOTIF_OFF) }
+}
+
+/// True if `buf` parses cleanly as notification chunks and contains an id-1 IMU chunk (>=18 B).
+/// Used to tell the two chunk offsets apart: at the wrong offset a length overruns the buffer.
+fn chunks_have_imu(mut buf: &[u8]) -> bool {
+    let mut found = false;
+    while buf.len() >= 2 {
+        let id = buf[0] & 0x1F;
+        let len = ((buf[0] >> 5) | ((buf[1] & 0x0F) << 3)) as usize;
+        if id == 0 && len == 0 {
+            break;
+        }
+        if buf.len() < 2 + len {
+            return false; // overrun -> this offset is wrong
+        }
+        if id == 1 && len >= 18 {
+            found = true;
+        }
+        buf = &buf[2 + len..];
+    }
+    found
+}
+
+/// Notification-chunk offset for `slot`'s uplink payload `p`. Detected once (by finding the id-1
+/// IMU chunk) and cached; falls back to the legacy byte 7 until an IMU chunk is seen.
+pub fn notif_offset(slot: u8, p: &[u8]) -> usize {
+    let i = slot as usize;
+    let cached = notif_off()[i];
+    if cached != 0 {
+        return cached as usize;
+    }
+    if is_stylus(slot) {
+        notif_off()[i] = 3;
+        return 3;
+    }
+    for cand in [3usize, 7] {
+        if cand <= p.len() && chunks_have_imu(&p[cand..]) {
+            notif_off()[i] = cand as u8;
+            return cand;
+        }
+    }
+    7
+}
+
 /// Controller type from its join request: bit 16 set = right hand (0x13001101 / 0x13011101).
 pub fn link_join(slot: u8, dev_type: u32) {
     let side = if dev_type & 0x1_0000 != 0 { Side::Right } else { Side::Left };
-    hands()[slot as usize] = Hand { side: Some(side), ..IDLE };
+    let stylus = dev_type == 0x2_2301; // MX Ink pulsar type
+    hands()[slot as usize] = Hand { side: Some(side), stylus, ..IDLE };
+    notif_off()[slot as usize] = 0; // re-detect the chunk offset for the new device
     publish();
+}
+
+/// Whether `slot` is an MX Ink stylus (chunks start at payload byte 3, id-20 report).
+pub fn is_stylus(slot: u8) -> bool {
+    hands()[slot as usize].stylus
 }
 
 pub fn link_drop(slot: u8) {
     hands()[slot as usize] = IDLE;
+    notif_off()[slot as usize] = 0;
     publish();
 }
 
@@ -283,6 +348,98 @@ fn is_gyro_source(slot: usize) -> bool {
         Some(_) => !hands().iter().any(|h| h.side == Some(want)),
         None => false,
     }
+}
+
+// ---- air-mouse (Mouse USB mode) ----
+
+/// Cursor speed: pixels per degree of rotation.
+const MOUSE_SENS: f32 = 45.0;
+/// Ignore gyro drift below this (deg/s).
+const MOUSE_DEADZONE_DPS: f32 = 1.5;
+/// Flip if turning right moves the cursor the wrong way / tilting up moves it down.
+const MOUSE_INVERT_X: bool = true;
+const MOUSE_INVERT_Y: bool = true;
+/// Stylus tip pressure (0..4095) that counts as a left click.
+const MOUSE_TIP_PRESS: u16 = 250;
+/// Controller trigger / grip PULL depth (0..4095, 0 at rest) that counts as a click.
+const MOUSE_TRIG_PRESS: u16 = (ANALOG_MAX as u32 * 35 / 100) as u16;
+const MOUSE_GRIP_PRESS: u16 = (ANALOG_MAX as u32 * 40 / 100) as u16;
+/// Thumbstick deflection (of 32000) past which the controller scrolls, and the wheel rate.
+const MOUSE_SCROLL_DEADZONE: i32 = STICK_FULL * 30 / 100;
+const MOUSE_SCROLL_RATE: f32 = 12.0; // wheel notches/sec at full deflection
+
+/// Sub-count cursor / wheel accumulators (dx, dy, wheel) and the last IMU timestamp.
+static mut MOUSE_ACC: [f32; 3] = [0.0; 3];
+static mut MOUSE_LAST_TS: u32 = 0;
+static mut MOUSE_HAS_TS: bool = false;
+
+fn mouse_state() -> (&'static mut [f32; 3], &'static mut u32, &'static mut bool) {
+    unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(MOUSE_ACC),
+            &mut *core::ptr::addr_of_mut!(MOUSE_LAST_TS),
+            &mut *core::ptr::addr_of_mut!(MOUSE_HAS_TS),
+        )
+    }
+}
+
+/// Compute and signal a mouse report from `h`'s latest IMU sample and inputs. Called per id-1 sample
+/// of the gyro-source hand while in Mouse USB mode.
+fn emit_mouse(h: &Hand) {
+    let s = settings::get();
+    let (acc, last_ts, has_ts) = mouse_state();
+
+    // dt from the controller timestamp (µs), clamped like the host air mouse.
+    let dt = if *has_ts {
+        let d = h.imu.ts.wrapping_sub(*last_ts) as f32 / 1_000_000.0;
+        if d <= 0.0 || d > 0.1 { 0.004 } else { d }
+    } else {
+        0.004
+    };
+    *last_ts = h.imu.ts;
+    *has_ts = true;
+
+    // Map gyro into the model frame (same imu_map the DS4 gyro uses): [0]=pitch, [1]=yaw, [2]=roll.
+    let pick = |i: usize| {
+        let axis = (s.imu_map[i] & 0x03) as usize;
+        let v = h.imu.gyro[axis.min(2)] as f32;
+        if s.imu_map[i] & 0x80 != 0 { -v } else { v }
+    };
+    let lsb = if h.stylus { 12.288 } else { 8.192 }; // MX Ink reads 1.5x fast
+    let mut yaw = pick(1) / lsb;
+    let mut pitch = pick(0) / lsb;
+    if yaw.abs() < MOUSE_DEADZONE_DPS { yaw = 0.0; }
+    if pitch.abs() < MOUSE_DEADZONE_DPS { pitch = 0.0; }
+    acc[0] += yaw * dt * MOUSE_SENS * if MOUSE_INVERT_X { -1.0 } else { 1.0 };
+    acc[1] += pitch * dt * MOUSE_SENS * if MOUSE_INVERT_Y { -1.0 } else { 1.0 };
+
+    // Clicks + scroll.
+    let b = h.buttons;
+    let mut btn = 0u8;
+    if h.stylus {
+        // id-20 remap: A=0x01, B=0x02, Meta=0x08; h.trigger = tip, h.grip = side pressure.
+        if b & 0x01 != 0 || h.trigger > MOUSE_TIP_PRESS { btn |= 0x01; } // left
+        if b & 0x02 != 0 { btn |= 0x02; } // right (B)
+        if b & 0x08 != 0 { btn |= 0x04; } // middle (Meta)
+    } else {
+        // controller: h.trigger / h.grip are pull depth (0 at rest); id-4 bits 0 A, 1 B, 2 stick.
+        if b & 0x01 != 0 || h.trigger > MOUSE_TRIG_PRESS { btn |= 0x01; } // left
+        if b & 0x02 != 0 || h.grip > MOUSE_GRIP_PRESS { btn |= 0x02; } // right
+        if b & 0x04 != 0 { btn |= 0x04; } // middle (stick click)
+        // thumbstick Y -> wheel (push up = scroll up)
+        let sy = h.stick.1 as i32;
+        if sy.abs() > MOUSE_SCROLL_DEADZONE {
+            acc[2] += (sy as f32 / STICK_FULL as f32) * MOUSE_SCROLL_RATE * dt;
+        }
+    }
+
+    let take = |v: &mut f32| -> i8 {
+        let n = if *v > 127.0 { 127 } else if *v < -127.0 { -127 } else { *v as i32 };
+        *v -= n as f32;
+        n as i8
+    };
+    let report = [btn, take(&mut acc[0]) as u8, take(&mut acc[1]) as u8, take(&mut acc[2]) as u8];
+    MOUSE.signal(report);
 }
 
 /// One notification payload (the entries after the 4-byte log item).
@@ -320,6 +477,9 @@ pub fn link_notifications(slot: u8, mut buf: &[u8]) {
                 if h.imu.gyro.iter().any(|g| (*g as i32).abs() > STILL_GYRO) {
                     activity()[slot].moving = true;
                 }
+                if gyro_source && settings::get().mode == settings::Mode::Mouse {
+                    emit_mouse(h);
+                }
                 changed |= gyro_source;
             }
             2 if len >= 4 => {
@@ -335,6 +495,28 @@ pub fn link_notifications(slot: u8, mut buf: &[u8]) {
             }
             4 if len >= 1 => {
                 h.buttons = d[0];
+                changed = true;
+            }
+            20 if len >= 5 => {
+                // MX Ink stylus: [0x04][tip 12-bit + side 12-bit packed in 3 B][buttons].
+                h.trigger = (d[1] as u16) | (((d[2] & 0x0F) as u16) << 8); // tip pressure -> RT
+                h.grip = ((d[2] >> 4) as u16) | ((d[3] as u16) << 4); // side pressure -> LT
+                // d[4] bits: 0x01 A click, 0x02 B click, 0x04 Meta, 0x08 A touch, 0x20 B touch,
+                // 0x10 side-pressure contact. Map the CLICK bits (touch alone must not fire).
+                let raw = d[4];
+                let mut b = 0u8;
+                if raw & 0x01 != 0 {
+                    b |= 0x01; // A click
+                }
+                if raw & 0x02 != 0 {
+                    b |= 0x02; // B click
+                }
+                if raw & 0x04 != 0 {
+                    b |= 0x08; // Meta click
+                }
+                h.buttons = b;
+                // Capacitive touch of A / B (for later touch-to-aim), in h.touch bits 0..1.
+                h.touch = (raw & 0x08) >> 3 | (raw & 0x20) >> 4;
                 changed = true;
             }
             5 if len >= 1 => h.touch = d[0],
@@ -459,6 +641,21 @@ fn build() -> Pad {
         let Some(side) = h.side else { continue };
         let b = h.buttons;
         let (x, y) = stick(h.stick, deadzone);
+        if h.stylus {
+            // MX Ink: fixed mapping, independent of single/combined mode.
+            p.rt = trigger(h.trigger); // tip pressure
+            p.lt = trigger(h.grip); // side pressure
+            if b & 0x01 != 0 {
+                p.buttons |= BTN_A;
+            }
+            if b & 0x02 != 0 {
+                p.buttons |= BTN_B;
+            }
+            if b & 0x08 != 0 {
+                p.buttons |= BTN_GUIDE;
+            }
+            continue;
+        }
         if connected == 1 && s.single_mode {
             // Mini pad: stick = left stick, face = A / B, trigger = RT, grip = LT, menu = Start.
             for (bit, out) in [(0x01, BTN_A), (0x02, BTN_B), (0x04, BTN_LS), (0x08, BTN_START)] {

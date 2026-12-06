@@ -6,6 +6,7 @@ mod cobs;
 mod ds4;
 mod gamepad;
 mod link;
+mod mouse;
 mod pairing;
 mod radio;
 #[cfg(not(feature = "nicenano"))]
@@ -54,7 +55,7 @@ const CMD_PEEK: u8 = 0x07; // addr u32
 const CMD_DM_START: u8 = 0x10; // id0 u32, id1 u32, any u8
 const CMD_DM_SEND: u8 = 0x11; // hdr u8, payload...
 const CMD_DM_STATS: u8 = 0x12;
-const CMD_LINK_START: u8 = 0x20; // network_id u32, link_key [16], session u16
+const CMD_LINK_START: u8 = 0x20; // network_id u32, net_key [16], (opt) dev_key [16], session u16
 const CMD_LINK_STATS: u8 = 0x21;
 const CMD_PAIR_STORE: u8 = 0x22; // network_id u32, link_key [16]: save to flash and (re)start the link
 const CMD_PAIR_GET: u8 = 0x23;
@@ -69,6 +70,7 @@ const CMD_PAIR_START: u8 = 0x2B; // start pairing (or cancel it)
 const CMD_PAIR_EXPORT: u8 = 0x2C;
 const CMD_PAIR_FORGET: u8 = 0x2D;
 const CMD_STATUS: u8 = 0x2E;
+const CMD_RAW_NOTIFY: u8 = 0x2F; // on u8: forward decrypted uplink payloads as EV_LINK_DATA (input RE)
 const CMD_PAD_SET: u8 = 0x30; // 13-byte gamepad report
 const CMD_FW_BEGIN: u8 = 0x70; // len u32
 const CMD_FW_DATA: u8 = 0x71; // off u32, data...
@@ -110,6 +112,17 @@ async fn hid_task(mut writer: HidWriter<'static, UsbDriver, { gamepad::REPORT_LE
             Either::First(pad) => gamepad::hid_report(&pad),
             Either::Second(raw) => raw,
         };
+        let _ = writer.write(&report).await;
+    }
+}
+
+/// Mouse mode: write an air-mouse report per IMU sample (gamepad.rs does the cursor math).
+#[embassy_executor::task]
+async fn mouse_task(mut writer: HidWriter<'static, UsbDriver, { mouse::REPORT_LEN }>) -> ! {
+    writer.ready().await;
+    let _ = writer.write(&mouse::NEUTRAL).await;
+    loop {
+        let report = gamepad::MOUSE.wait().await;
         let _ = writer.write(&report).await;
     }
 }
@@ -197,7 +210,7 @@ fn rd_u32(b: &[u8]) -> u32 {
 /// Host the link from the pairing in flash, if any.
 fn start_stored_link() {
     if let Some(p) = pairing::load() {
-        link::start(p.network_id, &p.key, link::SESSION);
+        link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
     }
 }
 
@@ -253,17 +266,29 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             return 14;
         }
         CMD_LINK_START if a.len() >= 22 => {
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&a[4..20]);
-            link::start(rd_u32(a), &key, u16::from_le_bytes([a[20], a[21]]));
+            let mut net = [0u8; 16];
+            net.copy_from_slice(&a[4..20]);
+            // ECDH controllers also carry a device key: [id u32][net 16][dev 16][session u16].
+            if a.len() >= 38 {
+                let mut dev = [0u8; 16];
+                dev.copy_from_slice(&a[20..36]);
+                link::start(rd_u32(a), &net, &dev, u16::from_le_bytes([a[36], a[37]]));
+            } else {
+                link::start(rd_u32(a), &net, &net, u16::from_le_bytes([a[20], a[21]]));
+            }
         }
         CMD_PAIR_STORE if a.len() >= 20 => {
             let mut key = [0u8; 16];
             key.copy_from_slice(&a[4..20]);
-            let p = pairing::Pairing { network_id: rd_u32(a), key };
+            // Optional device key (ECDH): [id u32][net 16][dev 16]. Else dev = net.
+            let mut device_key = key;
+            if a.len() >= 36 {
+                device_key.copy_from_slice(&a[20..36]);
+            }
+            let p = pairing::Pairing { network_id: rd_u32(a), key, device_key };
             radio::stop();
             let ok = pairing::store(&p);
-            link::start(p.network_id, &p.key, link::SESSION);
+            link::start(p.network_id, &p.key, &p.device_key, link::SESSION);
             out[0] = EV_FW;
             out[1] = cmd[0];
             out[2] = ok as u8;
@@ -338,7 +363,7 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             let p = pairing::load();
             out[0] = EV_PAIR_EXPORT;
             out[1] = p.is_some() as u8;
-            let p = p.unwrap_or(pairing::Pairing { network_id: 0, key: [0; 16] });
+            let p = p.unwrap_or(pairing::Pairing { network_id: 0, key: [0; 16], device_key: [0; 16] });
             out[2..6].copy_from_slice(&p.network_id.to_le_bytes());
             out[6..22].copy_from_slice(&p.key);
             return 22;
@@ -368,6 +393,9 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             return n;
         }
         CMD_RUMBLE if a.len() >= 2 => link::rumble(a[0], a[1]),
+        CMD_RAW_NOTIFY if !a.is_empty() => {
+            link::RAW_NOTIFY.store(a[0] != 0, core::sync::atomic::Ordering::Relaxed)
+        }
         CMD_LINK_REQ if a.len() >= 3 => {
             out[0] = EV_DM_SENT;
             out[1] = link::request(a[0], a[1], a[2] != 0, &a[3..]) as u8;
@@ -528,6 +556,7 @@ async fn main(spawner: Spawner) {
     let (vid, pid, manufacturer, product) = match mode {
         settings::Mode::Ds4 => (ds4::VID, ds4::PID, "Sony Interactive Entertainment", "Wireless Controller"),
         settings::Mode::XInput => (xinput::VID, xinput::PID, "QuestPad", "QuestPad (XInput mode)"),
+        settings::Mode::Mouse => (mouse::VID, mouse::PID, "QuestPad", "QuestPad (Mouse mode)"),
         settings::Mode::Hid => (0x1209, 0x5151, "QuestPad", "QuestPad"),
     };
     let mut ucfg = embassy_usb::Config::new(vid, pid);
@@ -584,6 +613,25 @@ async fn main(spawner: Spawner) {
             let (pad_rx, pad_tx) = pad.split();
             spawner.spawn(ds4_task(pad_tx).unwrap());
             spawner.spawn(ds4_out_task(pad_rx).unwrap());
+            Some(class)
+        }
+        settings::Mode::Mouse => {
+            // Mouse HID (interface 0) + the serial port for the GUI / tools.
+            let hid_cfg = hid::Config {
+                report_descriptor: mouse::REPORT_DESCRIPTOR,
+                request_handler: None,
+                poll_ms: 1,
+                max_packet_size: 8,
+                hid_subclass: hid::HidSubclass::No,
+                hid_boot_protocol: hid::HidBootProtocol::None,
+            };
+            let writer = HidWriter::<_, { mouse::REPORT_LEN }>::new(
+                &mut builder,
+                HID_STATE.init(hid::State::new()),
+                hid_cfg,
+            );
+            let class = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
+            spawner.spawn(mouse_task(writer).unwrap());
             Some(class)
         }
         _ => {
