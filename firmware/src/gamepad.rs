@@ -713,14 +713,21 @@ fn build() -> Pad {
             if h.grip > grip_on {
                 p.buttons |= bumper;
             }
+            // One gamepad has one stick per side, but two controllers can share a side. Take the more
+            // deflected one so a resting (centered) controller can't zero out the one being used.
+            let defl = (x as i32).abs() + (y as i32).abs();
             if side == Side::Left {
                 p.lt = p.lt.max(trigger(h.trigger));
-                p.lx = x;
-                p.ly = y;
+                if defl > (p.lx as i32).abs() + (p.ly as i32).abs() {
+                    p.lx = x;
+                    p.ly = y;
+                }
             } else {
                 p.rt = p.rt.max(trigger(h.trigger));
-                p.rx = x;
-                p.ry = y;
+                if defl > (p.rx as i32).abs() + (p.ry as i32).abs() {
+                    p.rx = x;
+                    p.ry = y;
+                }
             }
         }
         let hold_ms = s.touch_hold_10ms as u64 * 10;
