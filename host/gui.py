@@ -329,6 +329,8 @@ class App:
         self.version = version
         self.status_var.set(f"Connected: {version}")
         self.worker.call(lambda b: b.settings_get(), self._show_settings)
+        # The firmware only forwards uplinks (for the input readout + motion feed) when asked.
+        self.worker.call(lambda b: b.raw_notify(True))
 
     def _on_disconnected(self, _):
         if self.connected or not self.status_var.get().startswith("Dongle not found"):

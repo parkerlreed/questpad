@@ -755,9 +755,15 @@ fn uplink(l: &mut Link, job: Job, mic_ok: bool) {
             crate::gamepad::PowerAction::None => {}
         }
     }
-    let mut data = heapless::Vec::new();
-    let _ = data.extend_from_slice(p);
-    let _ = EVENTS.try_send(Event::LinkData { slot, rssi, mic_ok: true, data });
+    // Forward uplinks to the host only when a host tool asked for it (RAW_NOTIFY), and then only
+    // every 4th frame (~125 Hz/device). The gamepad report is built on-device and needs none of
+    // this; forwarding every uplink over USB (~1700/s with four controllers) starved the beacon
+    // scheduler and dropped controllers. 125 Hz is plenty for the GUI readout and the DSU motion feed.
+    if RAW_NOTIFY.load(core::sync::atomic::Ordering::Relaxed) && l.frame & 3 == 0 {
+        let mut data = heapless::Vec::new();
+        let _ = data.extend_from_slice(p);
+        let _ = EVENTS.try_send(Event::LinkData { slot, rssi, mic_ok: true, data });
+    }
 }
 
 /// Reuse the device's slot if it is rejoining, else take the first free one (1..4).

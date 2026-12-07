@@ -54,36 +54,35 @@ def main():
         print("no controllers connected."); return
 
     counts = defaultdict(int)
-    frames = 0
+    # Uplinks are forwarded to the host only on request, and then only every 4th frame, so the
+    # firmware's own counters (link_stats) are the authoritative rate; the host count is a 1/4 sample.
+    b.raw_notify(True)
+    THROTTLE = 4
     s0 = b.link_stats()
     t0 = time.time()
-    while time.time() - t0 < secs:
-        for f in b.frames(timeout=0.2):
-            if f[0] == 0xA1 and len(f) >= 8 and f[3]:  # mic ok
-                frames += 1
-                counts[f[1]] += count_imu(bytes(f[4:]))
+    try:
+        while time.time() - t0 < secs:
+            for f in b.frames(timeout=0.2):
+                if f[0] == 0xA1 and len(f) >= 8 and f[3]:  # mic ok
+                    counts[f[1]] += count_imu(bytes(f[4:]))
+    finally:
+        b.raw_notify(False)
     dt = time.time() - t0
     s1 = b.link_stats()
     d = {k: s1[k] - s0[k] for k in s1}
 
-    print(f"--- host-side IMU rate over {dt:.1f}s ---")
-    total = 0
-    for slot in sorted(SIDE):
-        hz = counts.get(slot, 0) / dt
-        total += counts.get(slot, 0)
-        print(f"  slot {slot} {SIDE[slot]:>6}: {hz:6.1f} Hz  ({counts.get(slot, 0)} samples)")
-    print(f"  {'TOTAL':>13}: {total / dt:6.1f} Hz  ({frames} uplink frames to host)\n")
-
     print(f"--- link-level (firmware counters) over {dt:.1f}s ---")
     print(f"  beacons:          {d['frames'] / dt:7.1f} Hz")
-    print(f"  decrypted uplinks:{d['mic_ok'] / dt:7.1f} Hz   (all slots; ~{d['mic_ok'] / dt / n:.0f} Hz each)")
+    print(f"  late (skipped):   {d['late'] / dt:7.1f} Hz   <- beacon deadlines missed (desyncs/drops)")
+    print(f"  IMU/uplinks:      {d['mic_ok'] / dt:7.1f} Hz total   (~{d['mic_ok'] / dt / n:.0f} Hz per device)")
     print(f"  CRC bad:          {d['rx_crc_bad'] / dt:7.1f} Hz")
     print(f"  MIC bad:          {d['mic_bad'] / dt:7.1f} Hz")
-    print(f"  max CCM time:     {s1['ccm_max_us']} us")
-    drop = d['mic_ok'] - frames
-    if d['mic_ok']:
-        print(f"\n  host received {frames}/{d['mic_ok']} decrypted uplinks "
-              f"({100 * frames / d['mic_ok']:.0f}%); {drop} dropped on the USB/host path")
+    print(f"  max CCM time:     {s1['ccm_max_us']} us  (of the 2000 us frame)\n")
+
+    print(f"--- host-side per-device IMU (1/{THROTTLE} sample x{THROTTLE}) ---")
+    for slot in sorted(SIDE):
+        hz = counts.get(slot, 0) * THROTTLE / dt
+        print(f"  slot {slot} {SIDE[slot]:>6}: ~{hz:6.1f} Hz")
 
 
 if __name__ == "__main__":
