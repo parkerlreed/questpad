@@ -177,7 +177,7 @@ class App:
                                  touch_right=7, touch_both=0, touch_hold_10ms=15, touch_pct=60))
         self._on_status(dict(mode="DS4", paired=True, pair_state="idle",
                              controllers=[(1, "left", 100), (2, "right", 80), (3, "right", 90)],
-                             stylus={3: True}))
+                             stylus={3: True}, legacy={1: True}))
         self.ctl_rows[1]["inputs"].set(".Y.. stick  +12, +71  trig   0  grip  86")
         self.ctl_rows[2]["inputs"].set("A... stick   +0,  +0  trig  64  grip   0")
         self.motion_var.set(1)
@@ -208,7 +208,7 @@ class App:
             name = tk.StringVar(value="")
             state = tk.StringVar(value="")
             inputs = tk.StringVar(value="")
-            ttk.Label(rowf, textvariable=name, width=9).pack(side="left")
+            ttk.Label(rowf, textvariable=name, width=11).pack(side="left")
             ttk.Label(rowf, textvariable=state, width=16).pack(side="left")
             batt = ttk.Progressbar(rowf, length=80, maximum=100)
             batt.pack(side="left", padx=6)
@@ -362,6 +362,7 @@ class App:
         paired = "paired" if st["paired"] else "not paired yet"
         self.status_var.set(f"Connected - {mode} mode, {paired}")
         stylus_map = st.get("stylus", {})
+        legacy_map = st.get("legacy", {})
         devices = sorted(st["controllers"], key=lambda c: c[0])  # fill rows top-to-bottom, by slot
         self.slot_row = {}
         for i, row in enumerate(self.ctl_rows):
@@ -372,11 +373,17 @@ class App:
                 continue
             slot, side, battery = devices[i]
             is_sty = stylus_map.get(slot, False)
-            if slot not in self.hands or self.hands[slot][0] != side or self.hands[slot][1] != is_sty:
-                self.hands[slot] = (side, is_sty, Hand())
+            is_leg = legacy_map.get(slot, False)
+            if slot not in self.hands or self.hands[slot][:3] != (side, is_sty, is_leg):
+                self.hands[slot] = (side, is_sty, is_leg, Hand())
             row["slot"] = slot
             self.slot_row[slot] = i
-            row["name"].set("Stylus" if is_sty else side.capitalize())
+            if is_sty:
+                name = "Stylus"
+            else:
+                kind = "Quest 1/2" if is_leg else "Quest 3"
+                name = f"{kind} {side[0].upper()}"  # e.g. "Quest 3 L", "Quest 1/2 R"
+            row["name"].set(name)
             flags = st.get("flags", {}).get(slot, 0)
             text = f"connected ({battery}%)" if battery is not None else "connected"
             if flags & Bridge.STATUS_DEAD_BATTERY:
@@ -404,17 +411,18 @@ class App:
             ps = Bridge.PAIR_STATES[f[1]] if f[1] < len(Bridge.PAIR_STATES) else ""
             self.pair_var.set(PAIR_TEXT.get(ps, ps))
         elif f[0] == 0xA1 and f[3] and f[1] in self.hands:
-            side, is_sty, h = self.hands[f[1]]
+            side, is_sty, is_leg, h = self.hands[f[1]]
             i = self.slot_row.get(f[1])
             if is_sty or i is None:
                 return  # the stylus uses a different (id-20) report; skip the Touch readout
-            row = self.ctl_rows[i]
             p = f[4:]
-            if len(p) > 3 + LOG_ITEM_LEN and p[2] & 0x40:
-                h.update(p[3 + LOG_ITEM_LEN:])
+            # chunks start at byte 7 for legacy Quest 1/2 (a 4-byte log item first), else byte 3.
+            off = 3 + LOG_ITEM_LEN if is_leg else 3
+            if len(p) > off and p[2] & 0x40:
+                h.update(p[off:])
                 names = "ABS*" if side == "right" else "XYS*"
-                btn = "".join(n if h.buttons >> i & 1 else "." for i, n in enumerate(names))
-                row["inputs"].set(
+                btn = "".join(n if h.buttons >> k & 1 else "." for k, n in enumerate(names))
+                self.ctl_rows[i]["inputs"].set(
                     f"{btn} stick {h.stick[0] // 330:+4d},{h.stick[1] // 330:+4d}  "
                     f"trig {h.trigger * 100 // 4095:3d}  grip {h.grip * 100 // 4095:3d}")
 

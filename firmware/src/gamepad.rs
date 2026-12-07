@@ -323,6 +323,12 @@ pub fn is_stylus(slot: u8) -> bool {
     hands()[slot as usize].stylus
 }
 
+/// A legacy Quest 1/2 Touch controller (notification offset 7), vs a Quest 3 Touch Plus (offset 3).
+/// Settles once the first IMU frame is decoded.
+pub fn is_legacy(slot: u8) -> bool {
+    notif_off()[slot as usize] == 7
+}
+
 pub fn link_drop(slot: u8) {
     hands()[slot as usize] = IDLE;
     notif_off()[slot as usize] = 0;

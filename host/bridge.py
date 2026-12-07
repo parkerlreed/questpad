@@ -302,14 +302,15 @@ class Bridge:
     @classmethod
     def parse_status(cls, f):
         n = f[4]
-        # byte f[i+1]: bit0 = right hand, bit1 = MX Ink stylus.
+        # byte f[i+1]: bit0 = right hand, bit1 = MX Ink stylus, bit2 = legacy Quest 1/2.
         ctl = [(f[i], "right" if f[i + 1] & 1 else "left", None if f[i + 2] == 255 else f[i + 2])
                for i in range(5, 5 + 3 * n, 3)]
         stylus = {f[i]: bool(f[i + 1] & 2) for i in range(5, 5 + 3 * n, 3)}
+        legacy = {f[i]: bool(f[i + 1] & 4) for i in range(5, 5 + 3 * n, 3)}
         flags = dict(zip((c[0] for c in ctl), f[5 + 3 * n : 5 + 4 * n])) if len(f) >= 5 + 4 * n else {}
         return dict(mode=cls.MODES[f[1]] if f[1] < len(cls.MODES) else f[1], paired=bool(f[2]),
                     pair_state=cls.PAIR_STATES[f[3]] if f[3] < 7 else f[3], controllers=ctl, flags=flags,
-                    stylus=stylus)
+                    stylus=stylus, legacy=legacy)
 
     def pair_start(self):
         """Pair a controller from the dongle (or cancel pairing). Progress arrives as 0xA7 frames."""

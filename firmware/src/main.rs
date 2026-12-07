@@ -408,8 +408,10 @@ fn handle(cmd: &[u8], out: &mut [u8]) -> usize {
             let mut n = 5;
             for &(slot, right, _) in &slots {
                 out[n] = slot;
-                // bit0 = right hand, bit1 = this device is the MX Ink stylus.
-                out[n + 1] = right as u8 | ((gamepad::is_stylus(slot) as u8) << 1);
+                // bit0 = right hand, bit1 = MX Ink stylus, bit2 = legacy Quest 1/2 (else Quest 3).
+                out[n + 1] = right as u8
+                    | ((gamepad::is_stylus(slot) as u8) << 1)
+                    | ((gamepad::is_legacy(slot) as u8) << 2);
                 out[n + 2] = gamepad::battery(slot).unwrap_or(255);
                 n += 3;
             }
